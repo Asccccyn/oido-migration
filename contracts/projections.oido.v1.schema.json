@@ -188,6 +188,11 @@
     "evidence_overview": {
       "type": "object",
       "properties": {
+        "readable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800
+        },
         "analysis_id": {
           "type": "string",
           "minLength": 1,

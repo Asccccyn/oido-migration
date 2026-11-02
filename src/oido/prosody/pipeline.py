@@ -137,6 +137,16 @@ def run_prosody(
         range_samples=base_range, variant_id=variant_id, timebase_id=timebase_id, method="voiced_or_rms_above_-50db",
     ))
 
+    # ── 语音段平均电平（执行包 P2 §6.2：默认概览交付 RMS dBFS 电平） ──────
+    # 只统计有声段内帧能量均值；无声段不计入（无声≠0 dBFS，rms.py 合同）。
+    # 旧 facts 无此键=缺省省略，不回填不伪造。
+    speech_mean_dbfs: Optional[float] = None
+    if segs.voiced and db.size:
+        voiced_frames = [db[int(s.start_s / rms_hop_s): int(s.end_s / rms_hop_s)] for s in segs.voiced]
+        joined = np.concatenate([f for f in voiced_frames if f.size]) if voiced_frames else np.array([])
+        if joined.size:
+            speech_mean_dbfs = round(float(np.mean(joined)), 1)
+
     # ── utterance_median 参照（无 voiced → None，不伪造） ────────────────
     median_f0 = robust_median_f0(f0_result)
 
@@ -269,6 +279,7 @@ def run_prosody(
         "timebase_id": timebase_id,
         "f0_median_hz": median_f0,
         "pitch_span_st": (12 * math.log2(max(voiced_f0) / min(voiced_f0))) if voiced_f0 else None,
+        "speech_mean_dbfs": speech_mean_dbfs,
         "reference_scope": UTTERANCE_MEDIAN.scope,
         "leading_silence_s": segs.leading_silence_s,
         "trailing_silence_s": segs.trailing_silence_s,

@@ -102,8 +102,44 @@ def error_body(code: str, message: str, *, retryable: Optional[bool] = None) -> 
     return body
 
 
+def readable_overview(facts: dict) -> Optional[str]:
+    """宿主默认注入的可读声音观察（执行包 P2 §6.4）。
+
+    只从 facts 派生的确定性中文文字：总时长/语音区间（检测阈）/语音段平均电平（RMS dBFS）/
+    首尾低电平区间/较长停顿的时间区间。不写绝对无声、不写字词归属（对齐低置信时只给时间区间，
+    §6.3）、不塞低质量 pitch（§6.4）。缺测键一律省略，不回填。返回 None=无可读事实（调用方如实降级）。
+    """
+    duration = facts.get("duration_s")
+    if not isinstance(duration, (int, float)) or not duration > 0:
+        return None
+    lines = [f"录音总长约 {float(duration):.1f} 秒。"]
+    leading = facts.get("leading_silence_s") or 0.0
+    trailing = facts.get("trailing_silence_s") or 0.0
+    voiced_total = facts.get("voiced_total_s") or 0.0
+    if voiced_total > 0:
+        speech_end = max(float(duration) - trailing, leading)
+        level = facts.get("speech_mean_dbfs")
+        level_text = f"，语音段平均录音电平约 {float(level):.0f} dBFS" if isinstance(level, (int, float)) else ""
+        lines.append(f"{float(leading):.1f}—{speech_end:.1f} 秒之间检测到语音（有声/能量检测，阈 −50 dBFS{level_text}）。")
+        if leading >= 0.3:
+            lines.append(f"开头 {float(leading):.1f} 秒未检测到语音（低于检测阈，非绝对无声）。")
+        if trailing >= 0.3:
+            lines.append(f"末尾 {float(trailing):.1f} 秒未检测到语音（低于检测阈，非绝对无声）。")
+    else:
+        lines.append("整段未检测到语音（检测阈 −50 dBFS；不能据此断言绝对无声）。")
+    for pause in sorted(facts.get("pauses", []) or [], key=lambda p: -(p.get("duration_ms") or 0))[:3]:
+        dur_s = (pause.get("duration_ms") or 0) / 1000.0
+        if dur_s < 0.5 or pause.get("start_s") is None or pause.get("end_s") is None:
+            continue
+        lines.append(f"{float(pause['start_s']):.1f}—{float(pause['end_s']):.1f} 秒处停顿约 {dur_s:.1f} 秒（时间区间，未做逐字定位）。")
+    units = facts.get("units") or []
+    if units and not facts.get("alignment_source") and voiced_total > 0:
+        lines.append(f"语速约 {len(units) / float(voiced_total):.1f} 音节/秒（按有声时长）。")
+    return "\n".join(lines) if len(lines) > 1 else None
+
+
 def evidence_overview(*, analysis_id: str, revision: int, facts: dict) -> dict:
-    """默认证据概览：2-8 条有定位声学观察 + 限制。转写不重复。"""
+    """默认证据概览：2-8 条有定位声学观察 + 限制 + 可读投影（readable）。转写不重复。"""
     sr = facts["sr"]
     ms = lambda s: int(round(s * 1000.0))
     full_range = facts.get("range_ms") or [0, max(1, ms(facts.get("duration_s", 0.0)))]
@@ -162,6 +198,9 @@ def evidence_overview(*, analysis_id: str, revision: int, facts: dict) -> dict:
         "range_ms": full_range,
         "observations": observations,
     }
+    readable = readable_overview(facts)
+    if readable is not None:
+        overview["readable"] = readable
     limits = sorted(set(facts.get("limits", [])))[:8]
     if limits:
         overview["limits"] = limits
