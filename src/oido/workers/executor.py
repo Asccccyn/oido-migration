@@ -1,10 +1,12 @@
 """R6′（2026-10-23，她批 R6P 方案）：分析任务串行执行器。
 
 生产由 __main__ 以独立线程启动（uvicorn 之外、进程内单写者）：
-  - 领取：BEGIN IMMEDIATE 下取一条 queued（或租约过期的 running）→ 置 running+租约；
-  - 执行：复用 analysis_worker.process_one（阶段间设 fence 检查点，取消后不再推进新阶段；
-    已进入的 ffmpeg/pYIN 计算段不可抢占——如实等待其自然结束，不宣称 GPU 抢占）；
-  - 崩溃/重启：租约过期后重新领取（fence 保证迟到提交被拒）。
+  - 启动围栏（RV2-03，复审 20261106 第二轮）：本进程启动时，上一进程遗留的
+    未封版 queued/running 一律终结（cancelled + 递增 fence）——执行器随进程死，
+    这些作业没有在途 owner；E 侧按"消息无分析恢复/已封版快照"合同处理，不重算。
+    E 的 cancel/fence 对在线取消仍有效；启动后新建的作业照常执行。
+  - 领取：BEGIN IMMEDIATE 下取一条 queued（或本进程内租约过期的 running）→ 置
+    running+租约；执行：复用 analysis_worker.process_one（阶段间 fence 检查点）。
 测试与 MCP stdio 路径不启动线程：HTTP/MCP 同步行为维持（EXECUTOR_ACTIVE=False）。
 """
 from __future__ import annotations
@@ -20,6 +22,25 @@ EXECUTOR_ACTIVE = False  # __main__ 启动线程时置 True（HTTP wait_ms 据�
 
 def _now_rfc3339() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def terminate_unfenced_leftovers(conn: sqlite3.Connection) -> int:
+    """RV2-03：启动围栏——终结上一进程遗留的未封版作业（queued/running）。
+
+    只在执行器线程启动时调用一次：这些行没有活的 owner（执行器随上一进程死亡），
+    继续领取只会把旧计算重跑到 partial（复审反例）。递增 fencing_token 使任何
+    迟到的旧提交也被拒。已终态（succeeded/partial/failed/cancelled）的行不动——
+    它们是已封版事实，读取面照常。
+    """
+    cur = conn.execute(
+        """UPDATE analysis_runs SET status = 'cancelled',
+           fencing_token = fencing_token + 1,
+           lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+           WHERE status IN ('queued', 'running')""",
+        (_now_rfc3339(),),
+    )
+    conn.commit()
+    return cur.rowcount
 
 
 def run_forever(db_path, poll_interval: float = 0.5) -> None:
@@ -38,6 +59,10 @@ def run_forever(db_path, poll_interval: float = 0.5) -> None:
     conn = open_db(db_path)
     owner = f"executor-{threading.get_ident()}"
     EXECUTOR_ACTIVE = True
+    # RV2-03：先围栏再领任务——上一进程遗留的未封版作业终结，不由本进程重跑
+    fence_terminated = terminate_unfenced_leftovers(conn)
+    if fence_terminated:
+        print(f"[executor] startup fence terminated {fence_terminated} unfenced job(s) from previous process", flush=True)
     objects = ObjectStore(cfg.data_root)
     assets = AssetService(conn, objects)
     analyses = AnalysisService(conn)
