@@ -130,38 +130,37 @@ class AssetService:
         """清扫该 owner 的未解决孤儿对象。
 
         - 只动**登记过**的键（写前意图行），不扫目录；
-        - 引用核对：被 active 资产引用的键视为有效对象，不删、仅标 resolved；
+        - 引用核对：被 active 资产引用的键视为有效对象，不删最终对象、仅标
+          resolved——但其键约束下的崩溃临时残留（RV03）仍回收；
         - 宽限：min_age_seconds 内的登记可能是进行中的上传，跳过（并发清扫保护）。
+        RV03（复审 20261106）：最终对象与该意图受键约束的临时对象（<key>.tmp-*，
+        fsync 后 rename 前中断的产物）都处理完才 resolved——此前消费者只删最终键，
+        随机 .tmp 任何人都认不出，真实入库中断后永久残留。
         删文件成功才标记 resolved；失败保留行供下次重试。
         """
         now = utc_now_rfc3339()
         cutoff = (
             datetime.now(timezone.utc) - timedelta(seconds=min_age_seconds)
         ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        # 先把"其实已被正式资产引用"的陈旧意图标记 resolved（对象有效，不能删）
-        self.conn.execute(
-            """UPDATE orphan_objects SET resolved_at = ?
-               WHERE owner = ? AND resolved_at IS NULL AND created_at <= ?
-                 AND EXISTS (SELECT 1 FROM audio_assets aa
-                             WHERE aa.original_object_key = orphan_objects.object_key
-                               AND aa.lifecycle = 'active')""",
-            (now, owner, cutoff),
-        )
         rows = self.conn.execute(
-            """SELECT orphan_id, object_key FROM orphan_objects
-               WHERE owner = ? AND resolved_at IS NULL AND created_at <= ?
-                 AND NOT EXISTS (SELECT 1 FROM audio_assets aa
-                                 WHERE aa.original_object_key = orphan_objects.object_key
-                                   AND aa.lifecycle = 'active')""",
+            """SELECT orphan_id, object_key,
+                      EXISTS (SELECT 1 FROM audio_assets aa
+                              WHERE aa.original_object_key = orphan_objects.object_key
+                                AND aa.lifecycle = 'active') AS referenced
+               FROM orphan_objects
+               WHERE owner = ? AND resolved_at IS NULL AND created_at <= ?""",
             (owner, cutoff),
         ).fetchall()
         resolved = 0
         for row in rows:
             try:
-                self.objects.delete(row["object_key"])
+                if row["referenced"]:
+                    self.objects.delete_temp_children(row["object_key"])
+                else:
+                    self.objects.delete(row["object_key"])
+                    self.objects.delete_temp_children(row["object_key"])
             except OSError:
-                continue          # 文件不在（ObjectStore 对 FileNotFoundError 静默）或删失败：
-                                 # 前者会在下方标记 resolved，后者保留行重试
+                continue          # 删除失败：保留行，下次重试（不假标 resolved）
             self.conn.execute(
                 "UPDATE orphan_objects SET resolved_at = ? WHERE orphan_id = ?",
                 (now, row["orphan_id"]),
@@ -231,6 +230,8 @@ class AssetService:
             if variant["object_key"]:
                 try:
                     self.objects.delete(variant["object_key"])
+                    # RV03：同键约束下的崩溃临时残留一并回收（variant 重写中断产物）
+                    self.objects.delete_temp_children(variant["object_key"])
                 except OSError:
                     cleanup_failed = True
         artifact_rows = self.conn.execute(
@@ -242,11 +243,13 @@ class AssetService:
         for artifact in artifact_rows:
             try:
                 self.objects.delete(artifact["object_key"])
+                self.objects.delete_temp_children(artifact["object_key"])
                 artifact_ids_removed.append(artifact["artifact_id"])
             except OSError:
                 cleanup_failed = True          # 行保留：重试可再次枚举该对象
         try:
             self.objects.delete(row["original_object_key"])
+            self.objects.delete_temp_children(row["original_object_key"])
         except OSError:
             cleanup_failed = True
 
