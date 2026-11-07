@@ -32,6 +32,14 @@ def main() -> None:
     db_path = cfg.data_root / "metadata" / "oido.sqlite3"
     conn = open_db(db_path)
     migrate(conn)
+    # R3-V03（第三轮复审）：启动围栏在**开始接纳前**同步完成——旧实现在 executor 线程内
+    # 异步执行围栏，uvicorn 可先于围栏接纳新任务、随后被围栏误取消。此处单线程先终结
+    # 上一进程遗留的 queued/running，再启动执行器与 HTTP（run_forever 内的围栏保留为
+    # 幂等兜底，正常路径在启动时已无事可清）。
+    from oido.workers.executor import terminate_unfenced_leftovers
+    fenced = terminate_unfenced_leftovers(conn)
+    if fenced:
+        print(f"[oido] startup fence terminated {fenced} unfenced job(s) from previous process", flush=True)
     # R6′（2026-10-23）：分析任务串行执行器——独立线程+独立连接（此前 wait_ms=0 只落
     # queued 无消费者；正值内联跑完 DSP 不守期限）。EXECUTOR_ACTIVE=True 后 HTTP wait_ms
     # 走轮询语义。
