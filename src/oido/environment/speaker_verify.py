@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import gcd
 from pathlib import Path
 from typing import Any
@@ -30,8 +30,9 @@ SPEAKER_SR = 16000
 MAX_WINDOW_SAMPLES = 160000  # 10s @ 16kHz
 MASK_FRAMES = 589
 FRAME_SAMPLES = 320          # 20ms @ 16kHz
-MIN_VERIFY_ACTIVE_MS = 400   # 有效活跃语音至少 400ms（不把纯静音计入长度）
-MIN_ENROLL_ACTIVE_MS = 800   # 登记有效活跃语音至少 800ms
+MIN_VERIFY_ACTIVE_MS = 200   # R02：支持 200ms+ 有效短词核验（如“不对。”），仍严格剔除静音与极短点击噪声
+SHORT_VERIFY_WINDOW_MS = 400 # <400ms 标记 short_window=True，供上游与审计如实知情
+MIN_ENROLL_ACTIVE_MS = 800   # 登记有效活跃语音至少 800ms（严格不变）
 MIN_FRAME_RMS = 3e-3         # ~ -50 dBFS 单帧活跃门限
 MIN_RMS = 1e-3               # ~ -60 dBFS 整段门限
 MAX_TONAL_RATIO = 0.80       # 单窄带频率能量占比 >80% 视为纯正弦/机械单音
@@ -50,6 +51,8 @@ class VerifyResult:
     preprocess_version: str = PREPROCESS_VERSION
     audio_duration_ms: int = 0
     effective_speech_ms: int = 0
+    active_intervals_ms: list[list[int]] = field(default_factory=list)
+    short_window: bool = False
     template_owner: str | None = None
     template_sample_count: int | None = None
     reason: str | None = None
@@ -66,6 +69,8 @@ class VerifyResult:
             "preprocess_version": self.preprocess_version,
             "audio_duration_ms": int(self.audio_duration_ms),
             "effective_speech_ms": int(self.effective_speech_ms),
+            "active_intervals_ms": [list(iv) for iv in self.active_intervals_ms],
+            "short_window": bool(self.short_window),
             "template_owner": self.template_owner,
             "template_sample_count": self.template_sample_count,
             **({"reason": self.reason} if self.reason else {}),
@@ -134,11 +139,11 @@ def _resample_16k(samples: np.ndarray, sr: int) -> np.ndarray:
     return resample_poly(x, SPEAKER_SR // g, sr // g).astype(np.float32)
 
 
-def extract_active_audio(wav_16k: np.ndarray) -> tuple[np.ndarray, int, float]:
-    """抽取非静音活跃帧并计算有效语音时长（ms）与窄带单音占比（用于剔除静音与纯正弦）。"""
+def extract_active_audio(wav_16k: np.ndarray) -> tuple[np.ndarray, int, float, list[list[int]]]:
+    """抽取非静音活跃帧并计算有效语音时长（ms）、窄带单音占比及活跃区间证据（ms）。"""
     total = int(wav_16k.shape[0])
     if total < FRAME_SAMPLES:
-        return np.zeros(0, dtype=np.float32), 0, 1.0
+        return np.zeros(0, dtype=np.float32), 0, 1.0, []
     n_frames = total // FRAME_SAMPLES
     trimmed = wav_16k[: n_frames * FRAME_SAMPLES].reshape(n_frames, FRAME_SAMPLES)
     frame_rms = np.sqrt(np.mean(trimmed.astype(np.float64) ** 2, axis=1))
@@ -149,7 +154,7 @@ def extract_active_audio(wav_16k: np.ndarray) -> tuple[np.ndarray, int, float]:
     active_count = int(np.sum(active_mask))
     active_ms = active_count * 20
     if active_count == 0:
-        return np.zeros(0, dtype=np.float32), 0, 1.0
+        return np.zeros(0, dtype=np.float32), 0, 1.0, []
 
     # 拼出连续活跃语音（保留相邻 1 帧桥接，避免词内爆破音前短停被切碎）
     bridged = active_mask.copy()
@@ -157,6 +162,18 @@ def extract_active_audio(wav_16k: np.ndarray) -> tuple[np.ndarray, int, float]:
         if active_mask[i - 1] and active_mask[i + 1]:
             bridged[i] = True
     active_wav = trimmed[bridged].reshape(-1).astype(np.float32)
+
+    # 合并连续活跃帧区间（[start_ms, end_ms]）作为可复核的有效人声区间证据
+    active_intervals_ms: list[list[int]] = []
+    start_f: int | None = None
+    for idx, flag in enumerate(bridged):
+        if flag and start_f is None:
+            start_f = idx
+        elif not flag and start_f is not None:
+            active_intervals_ms.append([start_f * 20, idx * 20])
+            start_f = None
+    if start_f is not None:
+        active_intervals_ms.append([start_f * 20, n_frames * 20])
 
     # 窄带纯音检测：在活跃段上计算 1024 点 FFT，若最窄 ~94Hz（6 bin）占总能量 >80%，则为纯正弦/机械单音
     win_len = min(1024, active_wav.shape[0])
@@ -177,7 +194,7 @@ def extract_active_audio(wav_16k: np.ndarray) -> tuple[np.ndarray, int, float]:
         tonal_ratio = float(np.median(ratios)) if ratios else 1.0
     else:
         tonal_ratio = 0.0
-    return active_wav, active_ms, tonal_ratio
+    return active_wav, active_ms, tonal_ratio, active_intervals_ms
 
 
 def extract_speaker_embedding(
@@ -191,17 +208,18 @@ def extract_speaker_embedding(
     """提取 L2 归一化说话人向量，并附带真实活跃时长与质量指标。"""
     rt = _get_runtime(models_dir)
     if rt is None or sr <= 0:
-        return None, {"reason": "model_unavailable", "audio_duration_ms": 0, "effective_speech_ms": 0}
+        return None, {"reason": "model_unavailable", "audio_duration_ms": 0, "effective_speech_ms": 0, "active_intervals_ms": []}
     wav = _resample_16k(samples, sr)
     audio_duration_ms = round(int(wav.shape[0]) * 1000.0 / SPEAKER_SR) if wav.shape[0] > 0 else 0
     rms = float(np.sqrt(np.mean(wav.astype(np.float64) ** 2))) if wav.shape[0] > 0 else 0.0
     if wav.shape[0] == 0 or rms < MIN_RMS:
-        return None, {"reason": "silent_or_empty", "audio_duration_ms": audio_duration_ms, "effective_speech_ms": 0}
+        return None, {"reason": "silent_or_empty", "audio_duration_ms": audio_duration_ms, "effective_speech_ms": 0, "active_intervals_ms": []}
 
-    active_wav, active_ms, tonal_ratio = extract_active_audio(wav)
+    active_wav, active_ms, tonal_ratio, active_intervals_ms = extract_active_audio(wav)
     meta: dict[str, Any] = {
         "audio_duration_ms": audio_duration_ms,
         "effective_speech_ms": active_ms,
+        "active_intervals_ms": active_intervals_ms,
         "tonal_ratio": round(tonal_ratio, 4),
     }
     if active_ms < min_active_ms:
@@ -505,10 +523,13 @@ class SpeakerVoiceprintService:
         )
         audio_dur = int(meta.get("audio_duration_ms", 0))
         active_ms = int(meta.get("effective_speech_ms", 0))
+        intervals = list(meta.get("active_intervals_ms") or [])
+        short_window = 0 < active_ms < SHORT_VERIFY_WINDOW_MS
         if meta.get("reason") == "cancelled":
             return VerifyResult(
                 "cancelled", None, None, threshold, speaker_id, SPEAKER_MODEL_ID,
                 audio_duration_ms=audio_dur, effective_speech_ms=active_ms,
+                active_intervals_ms=intervals, short_window=short_window,
                 template_owner=tpl["owner_principal"], template_sample_count=tpl["sample_count"],
                 reason="cancelled",
             )
@@ -516,6 +537,7 @@ class SpeakerVoiceprintService:
             return VerifyResult(
                 "too_short", None, None, threshold, speaker_id, SPEAKER_MODEL_ID,
                 audio_duration_ms=audio_dur, effective_speech_ms=active_ms,
+                active_intervals_ms=intervals, short_window=short_window,
                 template_owner=tpl["owner_principal"], template_sample_count=tpl["sample_count"],
                 reason=str(meta.get("reason") or "too_short"),
             )
@@ -530,6 +552,8 @@ class SpeakerVoiceprintService:
             model_id=SPEAKER_MODEL_ID,
             audio_duration_ms=audio_dur,
             effective_speech_ms=active_ms,
+            active_intervals_ms=intervals,
+            short_window=short_window,
             template_owner=tpl["owner_principal"],
             template_sample_count=tpl["sample_count"],
         )

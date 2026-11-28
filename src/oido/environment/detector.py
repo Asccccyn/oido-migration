@@ -94,6 +94,8 @@ def run_environment(
                 "noise_floor_dbfs": None,
                 "peak_dbfs": None,
                 "classifier_status": "signal_level_only",
+                "method": ENVIRONMENT_METHOD_VERSION,
+                "model_version": "signal_level_only",
                 "events": [],
             },
         )
@@ -267,6 +269,8 @@ def run_environment(
         "noise_floor_dbfs": round(noise_floor, 2) if noise_floor > -115.0 else None,
         "peak_dbfs": round(peak_db, 2) if peak_db > -115.0 else None,
         "classifier_status": classifier_status,
+        "method": ENVIRONMENT_METHOD_VERSION,
+        "model_version": classifier_status,
         "events": events,
     }
     return EnvironmentResult(

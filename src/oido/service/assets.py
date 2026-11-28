@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -21,6 +22,8 @@ from oido.storage.objects import ObjectStore
 # 自愈清扫的宽限：保护"意图已登记、文件已写、元数据事务未提交"的进行中上传
 # 不被同 owner 的并发清扫误删（另一连接看不到未提交事务，只能靠时间窗）
 UPLOAD_INTENT_GRACE_SECONDS = 300
+# R09：短期环境原音物理删除后，去原音结构化证据摘要的默认最长只读保留窗（秒）
+ENVIRONMENT_SUMMARY_TTL_SECONDS = 180
 
 
 class AssetError(Exception):
@@ -165,7 +168,10 @@ class AssetService:
                 "UPDATE orphan_objects SET resolved_at = ? WHERE orphan_id = ?",
                 (now, row["orphan_id"]),
             )
-            resolved += 1
+            # 被 active 资产引用的陈旧意图行未进入删除集，仅标 resolved_at 避免重复扫描，
+            # 不计入 resolved（已回收孤儿）数量
+            if not row["referenced"]:
+                resolved += 1
         self.conn.commit()
         return {"candidates": len(rows), "resolved": resolved}
 
@@ -253,8 +259,10 @@ class AssetService:
         except OSError:
             cleanup_failed = True
 
-        # ── 第 3 步：派生数据清库 + 终态（F03/R01）─────────────────────────
+        # ── 第 3 步：派生数据清库 + 终态（F03/R01；R09 短期环境去原音 TTL 摘要）─────
         try:
+            if row["retention"] == "temporary":
+                self._preserve_temporary_environment_summaries(audio_id=audio_id, owner=principal)
             self.conn.execute("DELETE FROM audio_transcripts WHERE audio_id = ?", (audio_id,))
             self.conn.execute(
                 """DELETE FROM evidence_items WHERE analysis_id IN
@@ -334,3 +342,109 @@ class AssetService:
             except AssetError:
                 continue
         return {"candidates": len(rows), "purged": purged}
+
+    def _has_env_summary_table(self) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='environment_evidence_summaries'"
+        ).fetchone()
+        return row is not None
+
+    def _preserve_temporary_environment_summaries(
+        self,
+        *,
+        audio_id: str,
+        owner: str,
+        ttl_seconds: int = ENVIRONMENT_SUMMARY_TTL_SECONDS,
+    ) -> int:
+        """R09：仅针对 retention='temporary' 且已完成的 environment 分析，在原音删除前
+        留存受 TTL 约束的去原音只读证据摘要；取消/失败/正式 standard 资产绝不留存。"""
+        if not self._has_env_summary_table():
+            return 0
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        expires_iso = (now_dt + timedelta(seconds=max(1, ttl_seconds))).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        # 顺手清理已过期的摘要行
+        self.conn.execute(
+            "DELETE FROM environment_evidence_summaries WHERE expires_at <= ?",
+            (now_iso,),
+        )
+        runs = self.conn.execute(
+            """SELECT r.analysis_id, r.revision, s.detail
+               FROM analysis_runs r
+               JOIN analysis_stages s ON s.analysis_id = r.analysis_id
+               WHERE r.audio_id = ?
+                 AND r.profile = 'environment'
+                 AND r.status IN ('succeeded', 'partial')
+                 AND s.capability = 'environment_facts'""",
+            (audio_id,),
+        ).fetchall()
+        saved = 0
+        for run in runs:
+            try:
+                detail = json.loads(run["detail"]) if run["detail"] else {}
+            except (TypeError, ValueError):
+                continue
+            env_facts = detail.get("environment") if isinstance(detail, dict) else None
+            if not isinstance(env_facts, dict):
+                continue
+            payload = json.dumps({"environment": env_facts}, ensure_ascii=False)
+            self.conn.execute(
+                """INSERT OR REPLACE INTO environment_evidence_summaries
+                   (analysis_id, owner, revision, payload_json, expires_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (run["analysis_id"], owner, int(run["revision"]), payload, expires_iso, now_iso),
+            )
+            saved += 1
+        return saved
+
+    def prune_expired_environment_summaries(self, *, now_iso: Optional[str] = None) -> int:
+        if not self._has_env_summary_table():
+            return 0
+        now = now_iso or utc_now_rfc3339()
+        cur = self.conn.execute(
+            "DELETE FROM environment_evidence_summaries WHERE expires_at <= ?",
+            (now,),
+        )
+        self.conn.commit()
+        return int(cur.rowcount or 0)
+
+    def get_environment_summary(
+        self,
+        analysis_id: str,
+        *,
+        principal: str,
+        now_iso: Optional[str] = None,
+    ) -> Optional[dict]:
+        """R09：在原音已删且处于 TTL 窗口内时，按 owner 隔离返回去原音只读环境摘要；过期自动清除并返回 None。"""
+        if not self._has_env_summary_table():
+            return None
+        now = now_iso or utc_now_rfc3339()
+        self.conn.execute(
+            "DELETE FROM environment_evidence_summaries WHERE expires_at <= ?",
+            (now,),
+        )
+        row = self.conn.execute(
+            """SELECT analysis_id, owner, revision, payload_json, expires_at
+               FROM environment_evidence_summaries
+               WHERE analysis_id = ? AND owner = ? AND expires_at > ?""",
+            (analysis_id, principal, now),
+        ).fetchone()
+        self.conn.commit()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            return None
+        env_facts = payload.get("environment") if isinstance(payload, dict) else None
+        if not isinstance(env_facts, dict):
+            return None
+        return {
+            "analysis_id": row["analysis_id"],
+            "revision": int(row["revision"]),
+            "profile": "environment",
+            "state": "ready",
+            "raw_audio_purged": True,
+            "expires_at": row["expires_at"],
+            "environment": env_facts,
+        }

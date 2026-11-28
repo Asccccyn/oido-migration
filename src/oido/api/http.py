@@ -446,6 +446,12 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         try:
             run = analyses.get(analysis_id, principal=principal)
         except AnalysisError as exc:
+            # R09：短期环境资产原音已删除但仍在证据 TTL 窗口内时，返回去原音只读摘要（不复活原音）
+            if exc.code == "not_visible" and assets is not None:
+                summary = assets.get_environment_summary(analysis_id, principal=principal)
+                if summary is not None:
+                    audit(conn, principal=principal, action="get_summary", object_id=analysis_id, decision="allow")
+                    return summary
             return _error_response(exc.http_status, exc.code, str(exc))
         if run["status"] == "failed":
             # RE-13c（2026-10-24 返修）：终态不再伪 409 retryable——失败=确定，取消=确定
@@ -694,6 +700,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         from oido.environment.speaker_verify import (
             DEFAULT_VERIFY_THRESHOLD,
             MIN_VERIFY_ACTIVE_MS,
+            SHORT_VERIFY_WINDOW_MS,
             SPEAKER_MODEL_ID,
             SpeakerVoiceprintService,
             VerifyResult,
@@ -759,10 +766,13 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
                     raise
                 audio_dur = int(meta.get("audio_duration_ms", 0))
                 active_ms = int(meta.get("effective_speech_ms", 0))
+                intervals = list(meta.get("active_intervals_ms") or [])
+                short_window = 0 < active_ms < SHORT_VERIFY_WINDOW_MS
                 if meta.get("reason") == "cancelled":
                     result = VerifyResult(
                         "cancelled", None, None, threshold, speaker_id, SPEAKER_MODEL_ID,
                         audio_duration_ms=audio_dur, effective_speech_ms=active_ms,
+                        active_intervals_ms=intervals, short_window=short_window,
                         template_owner=tpl["owner_principal"], template_sample_count=tpl["sample_count"],
                         reason="cancelled",
                     )
@@ -770,6 +780,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
                     result = VerifyResult(
                         "too_short", None, None, threshold, speaker_id, SPEAKER_MODEL_ID,
                         audio_duration_ms=audio_dur, effective_speech_ms=active_ms,
+                        active_intervals_ms=intervals, short_window=short_window,
                         template_owner=tpl["owner_principal"], template_sample_count=tpl["sample_count"],
                         reason=str(meta.get("reason") or "too_short"),
                     )
@@ -785,6 +796,8 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
                         model_id=SPEAKER_MODEL_ID,
                         audio_duration_ms=audio_dur,
                         effective_speech_ms=active_ms,
+                        active_intervals_ms=intervals,
+                        short_window=short_window,
                         template_owner=tpl["owner_principal"],
                         template_sample_count=tpl["sample_count"],
                     )
