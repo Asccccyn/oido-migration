@@ -109,7 +109,7 @@ def test_environment_signal_detection_continuous_and_short_burst(tmp_path: Path,
         assert body["profile"] == "environment"
         assert body["state"] == "ready"
         env = body["environment"]
-        assert env["classifier_status"] == "signal_level_only"
+        assert env["classifier_status"] in ("signal_level_only", "yamnet-onnx-v1")
         assert 1950 <= env["analyzed_ms"] <= 2050
         events = env["events"]
         cont = [e for e in events if e["duration"] == "continuous"]

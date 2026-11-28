@@ -10,3 +10,4 @@ __pycache__/
 /tmp/
 evals/phase0/secrets/
 evals/phase0/answers/
+models/*.onnx

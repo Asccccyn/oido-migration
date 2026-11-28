@@ -12,12 +12,17 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-ENVIRONMENT_METHOD_VERSION = "oido-env-signal-1"
+from oido.environment.sound_classifier import YAMNET_MODEL_ID, classify_environment_audio
+from oido.environment.speaker_verify import SpeakerVoiceprintService
+
+ENVIRONMENT_METHOD_VERSION = "oido-env-yamnet-1"
 FRAME_MS = 20
 HOP_MS = 10
 SHORT_MIN_MS = 80
@@ -72,8 +77,10 @@ def run_environment(
     sr: int,
     variant_id: str,
     timebase_id: str,
+    conn: sqlite3.Connection | None = None,
+    models_dir: Path | None = None,
 ) -> EnvironmentResult:
-    """在 16k mono float32 PCM 上执行信号级环境声学检测。"""
+    """在 16k mono float32 PCM 上执行环境声景分析（YAMNet 语义分类 + 本地声纹旁人区分 + 信号级兜底）。"""
     del audio_id
     total_samples = int(samples.shape[0])
     analyzed_ms = round(total_samples * 1000.0 / sr) if sr > 0 else 0
@@ -205,11 +212,59 @@ def run_environment(
                 )
             )
 
+    # 3) YAMNet 本地环境声语义分类（猫叫 / 狗叫 / 人声 / 交通 / 雨声 / 音乐等）+ 本地声纹旁人区分（裁定 1）
+    yamnet_ok, classified, yamnet_meta = classify_environment_audio(samples, sr, models_dir=models_dir)
+    classifier_status = YAMNET_MODEL_ID if yamnet_ok else "signal_level_only"
+    speaker_svc = SpeakerVoiceprintService(conn, models_dir=models_dir) if conn is not None else None
+    semantic_events: list[dict[str, Any]] = []
+    if yamnet_ok and classified:
+        for ev in classified:
+            cls_name = ev.cls
+            extra: dict[str, Any] = {
+                "score": ev.max_score,
+                "top_label": ev.top_label,
+                "source": YAMNET_MODEL_ID,
+            }
+            if cls_name == "speech" and speaker_svc is not None:
+                s0 = max(0, int(ev.start_ms * sr // 1000))
+                s1 = min(total_samples, max(s0 + 1, int(ev.end_ms * sr // 1000)))
+                ver = speaker_svc.verify(samples=samples[s0:s1], sr=sr, speaker_id="owner")
+                extra["speaker_status"] = ver.status
+                if ver.score is not None:
+                    extra["speaker_score"] = round(float(ver.score), 4)
+                if ver.status == "matched":
+                    # 确认是本人前台发言：不作为“旁边有人在说话”的背景事件上报
+                    continue
+                if ver.status == "bystander":
+                    cls_name = "nearby_speech"
+            semantic_events.append({
+                "cls": cls_name,
+                "start_ms": int(ev.start_ms),
+                "end_ms": int(ev.end_ms),
+                "duration": ev.duration,
+                "uncertainty": ev.uncertainty,
+                **extra,
+            })
+
+    # 若 YAMNet 产出有效语义事件，将其置于前部；对未被语义事件覆盖到的短突发/连续背景仍保留信号级兜底
+    if semantic_events:
+        def _overlaps_semantic(s_ms: int, e_ms: int) -> bool:
+            for se in semantic_events:
+                if min(e_ms, se["end_ms"]) - max(s_ms, se["start_ms"]) > 100:
+                    return True
+            return False
+
+        kept_signal = [
+            ev for ev in events
+            if not _overlaps_semantic(int(ev["start_ms"]), int(ev["end_ms"]))
+        ]
+        events = semantic_events + kept_signal
+
     facts = {
         "analyzed_ms": int(analyzed_ms),
         "noise_floor_dbfs": round(noise_floor, 2) if noise_floor > -115.0 else None,
         "peak_dbfs": round(peak_db, 2) if peak_db > -115.0 else None,
-        "classifier_status": "signal_level_only",
+        "classifier_status": classifier_status,
         "events": events,
     }
     return EnvironmentResult(
@@ -217,7 +272,12 @@ def run_environment(
         stages=[{
             "capability": "environment_signal",
             "status": "succeeded",
-            "detail": {"analyzed_ms": int(analyzed_ms), "events_detected": len(events), "classifier_status": "signal_level_only"},
+            "detail": {
+                "analyzed_ms": int(analyzed_ms),
+                "events_detected": len(events),
+                "classifier_status": classifier_status,
+                "yamnet_frames": yamnet_meta.get("frames", 0),
+            },
         }],
         evidence=evidence,
         facts=facts,

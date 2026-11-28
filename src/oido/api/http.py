@@ -524,6 +524,123 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
               object_id=f"{left.get('audio_ref')}|{right.get('audio_ref')}", decision="allow")
         return out
 
+    @app.get("/v1/speakers")
+    async def list_speakers(request: Request):
+        principal = await principal_of(request)
+        if conn is None:
+            return _error_response(503, "NOT_READY", "storage not attached")
+        from oido.environment.sound_classifier import yamnet_available
+        from oido.environment.speaker_verify import SpeakerVoiceprintService, speaker_model_available
+
+        svc = SpeakerVoiceprintService(conn)
+        speakers = svc.list_speakers()
+        audit(conn, principal=principal, action="speakers.list", object_id="-", decision="allow")
+        return {
+            "speaker_model_available": speaker_model_available(),
+            "sound_classifier_available": yamnet_available(),
+            "speakers": speakers,
+        }
+
+    @app.post("/v1/speakers/{speaker_id}/enroll")
+    async def enroll_speaker(speaker_id: str, request: Request):
+        principal = await principal_of(request)
+        if conn is None or variants is None or ingest is None or objects is None:
+            return _error_response(503, "NOT_READY", "storage not attached")
+        if not speaker_id or len(speaker_id) > 64 or not all(c.isalnum() or c in "_-" for c in speaker_id):
+            return _error_response(422, "INVALID_INPUT", "speaker_id must be 1-64 alphanumeric/_/- chars")
+        from oido.environment.speaker_verify import SpeakerVoiceprintService
+        import io
+        import soundfile as sf
+
+        ct = (request.headers.get("content-type") or "").lower()
+        display_name = request.query_params.get("display_name") or speaker_id
+        append = (request.query_params.get("append") or "").lower() in ("1", "true", "yes")
+        source_ref: str | None = None
+        if "application/json" in ct:
+            raw_json = await request.json()
+            audio_ref = raw_json.get("audio_ref")
+            if not isinstance(audio_ref, str) or not audio_ref:
+                return _error_response(422, "INVALID_INPUT", "audio_ref required for json enrollment")
+            display_name = str(raw_json.get("display_name") or display_name)
+            append = bool(raw_json.get("append", append))
+            source_ref = audio_ref
+            try:
+                audio_id = ingest.resolve(audio_ref, principal=principal)
+                asset = conn.execute(
+                    "SELECT original_object_key FROM audio_assets WHERE audio_id = ?", (audio_id,)
+                ).fetchone()
+                if asset is None:
+                    raise ValueError("asset missing")
+                original = objects.read_bytes(asset["original_object_key"])
+                variant = variants.ensure_decode_main(audio_id=audio_id, original_bytes=original)
+                samples = variants.load_pcm(variant)
+                sr = int(variant["sample_rate_hz"])
+            except Exception as exc:
+                return _error_response(404, "ASSET_NOT_FOUND", f"cannot load audio_ref: {exc}")
+        else:
+            raw_bytes = await request.body()
+            if not raw_bytes:
+                return _error_response(422, "INVALID_INPUT", "empty audio body")
+            try:
+                samples, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+            except Exception as exc:
+                return _error_response(422, "DECODE_FAILED", f"cannot decode audio: {exc}")
+
+        svc = SpeakerVoiceprintService(conn)
+        try:
+            enrolled = svc.enroll(
+                speaker_id=speaker_id,
+                display_name=display_name,
+                samples=samples,
+                sr=int(sr),
+                source_ref=source_ref,
+                append=append,
+            )
+        except RuntimeError as exc:
+            return _error_response(503, "MODEL_UNAVAILABLE", str(exc))
+        except ValueError as exc:
+            return _error_response(422, "AUDIO_TOO_SHORT", str(exc))
+        audit(conn, principal=principal, action="speakers.enroll", object_id=speaker_id, decision="allow")
+        return enrolled
+
+    @app.delete("/v1/speakers/{speaker_id}")
+    async def delete_speaker(speaker_id: str, request: Request):
+        principal = await principal_of(request)
+        if conn is None:
+            return _error_response(503, "NOT_READY", "storage not attached")
+        from oido.environment.speaker_verify import SpeakerVoiceprintService
+
+        deleted = SpeakerVoiceprintService(conn).delete(speaker_id)
+        audit(conn, principal=principal, action="speakers.delete", object_id=speaker_id, decision="allow")
+        return {"speaker_id": speaker_id, "deleted": deleted}
+
+    @app.post("/v1/speakers/verify")
+    async def verify_speaker(request: Request):
+        principal = await principal_of(request)
+        if conn is None:
+            return _error_response(503, "NOT_READY", "storage not attached")
+        from oido.environment.speaker_verify import DEFAULT_VERIFY_THRESHOLD, SpeakerVoiceprintService
+        import io
+        import soundfile as sf
+
+        speaker_id = request.query_params.get("speaker_id") or "owner"
+        try:
+            threshold = float(request.query_params.get("threshold") or DEFAULT_VERIFY_THRESHOLD)
+        except ValueError:
+            threshold = DEFAULT_VERIFY_THRESHOLD
+        raw_bytes = await request.body()
+        if not raw_bytes:
+            return _error_response(422, "INVALID_INPUT", "empty audio body")
+        try:
+            samples, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+        except Exception as exc:
+            return _error_response(422, "DECODE_FAILED", f"cannot decode audio: {exc}")
+        result = SpeakerVoiceprintService(conn).verify(
+            samples=samples, sr=int(sr), speaker_id=speaker_id, threshold=threshold
+        )
+        audit(conn, principal=principal, action="speakers.verify", object_id=speaker_id, decision="allow")
+        return result.to_dict()
+
     return app
 
 

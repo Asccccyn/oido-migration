@@ -93,6 +93,7 @@ def process_one(
                 sr=variant["sample_rate_hz"],
                 variant_id=variant["variant_id"],
                 timebase_id=variant["timebase_id"],
+                conn=conn,
             )
             if _cancelled():
                 return None
