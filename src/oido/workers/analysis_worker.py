@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from oido.domain.states import REASON_CODES
+from oido.environment.detector import run_environment
 from oido.prosody import pipeline
 from oido.prosody.pipeline import run_prosody
 from oido.service.analyses import AnalysisError, AnalysisService
@@ -22,6 +23,7 @@ from oido.service.variants import VariantError, VariantService
 from oido.storage.objects import ObjectStore
 
 FACTS_CAPABILITY = "prosody_facts"
+ENVIRONMENT_FACTS_CAPABILITY = "environment_facts"
 
 
 class WorkerError(Exception):
@@ -47,7 +49,7 @@ def process_one(
             """SELECT analysis_id FROM analysis_runs
                WHERE status = 'queued'
                   OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
-               ORDER BY created_at LIMIT 1""",
+               ORDER BY CASE WHEN profile = 'environment' THEN 1 ELSE 0 END, created_at LIMIT 1""",
             (now,),
         ).fetchone()
         if row is None:
@@ -79,6 +81,33 @@ def process_one(
         # 新 DSP 段（在途段不可抢占如实声明；迟到提交由 fence 拒）
         if _cancelled():
             return None
+        profile = lease["request"].get("profile") or "prosody"
+        decode_stage = {"capability": "decode", "status": "succeeded",
+                        "detail": {"decode_profile": "pcm_f32le_16000_mono",
+                                   "sr": variant["sample_rate_hz"],
+                                   "sample_count": variant["sample_count"]}}
+        if profile == "environment":
+            env_result = run_environment(
+                audio_id=audio_id,
+                samples=samples,
+                sr=variant["sample_rate_hz"],
+                variant_id=variant["variant_id"],
+                timebase_id=variant["timebase_id"],
+            )
+            if _cancelled():
+                return None
+            stages = [decode_stage] + env_result.stages + [{
+                "capability": ENVIRONMENT_FACTS_CAPABILITY, "status": "succeeded",
+                "detail": {"environment": env_result.facts},
+            }]
+            committed = analyses.commit_result(
+                analysis_id=analysis_id,
+                fencing_token=lease["fencing_token"],
+                status=env_result.status,
+                stages=stages,
+                evidence=env_result.evidence,
+            )
+            return committed
         transcript = ingest.transcript_of(audio_id)
         # RE-14e（2026-10-24 返修）：执行输入=排队时的转写快照——当前转写内容 hash 与请求
         # 记录不一致（排队后新转写到达/被改）时拒绝执行，如实失败；重新分析=新请求新 digest
@@ -175,3 +204,15 @@ def load_facts(conn: sqlite3.Connection, analysis_id: str) -> Optional[dict]:
         return None
     detail = json.loads(row["detail"])
     return detail.get("facts") if isinstance(detail, dict) else None
+
+
+def load_environment_facts(conn: sqlite3.Connection, analysis_id: str) -> Optional[dict]:
+    """读取 environment_facts stage detail（环境观察投影数据源）。"""
+    row = conn.execute(
+        "SELECT detail FROM analysis_stages WHERE analysis_id = ? AND capability = ?",
+        (analysis_id, ENVIRONMENT_FACTS_CAPABILITY),
+    ).fetchone()
+    if row is None or not row["detail"]:
+        return None
+    detail = json.loads(row["detail"])
+    return detail.get("environment") if isinstance(detail, dict) else None

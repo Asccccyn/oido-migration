@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from oido import providers
-from oido.auth import AuthError, audit, token_from_env, verify_bearer
+from oido.auth import AuthError, audit, siren_token_from_env, token_from_env, verify_bearer
 from oido.config import OidoConfig
 from oido.prosody import projections
 from oido.prosody.projections import ProjectionError
@@ -77,6 +77,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
     cfg = config or OidoConfig.from_env()
     app = FastAPI(title="oido", version="0.2.0")
     token = token_from_env()
+    siren_token = siren_token_from_env()
 
     objects = ObjectStore(cfg.data_root) if conn is not None else None
     assets = AssetService(conn, objects) if conn is not None and objects else None
@@ -98,7 +99,11 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
     # ── 鉴权依赖 ────────────────────────────────────────────────────────
     async def principal_of(request: Request) -> str:
         try:
-            return verify_bearer(request.headers.get("authorization"), token)
+            return verify_bearer(
+                request.headers.get("authorization"),
+                token,
+                extra_tokens={"siren": siren_token} if siren_token else None,
+            )
         except AuthError as exc:
             audit_deny(conn, request, exc.code)
             raise HTTPException(401, detail=exc.code) from exc
@@ -267,6 +272,9 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             return _error_response(503, "SERVICE_DISABLED", "offline_analysis flag is off", retryable=True)
         if body.profile not in PROFILES:
             return _error_response(422, "INVALID_PROFILE", f"unknown profile: {body.profile}")
+        if body.profile == "environment" and not cfg.enabled("environment_analysis"):
+            audit(conn, principal=principal, action="analyze", object_id=body.audio_ref, decision="deny")
+            return _error_response(503, "SERVICE_DISABLED", "environment_analysis flag is off", retryable=True)
         try:
             audio_id = ingest.resolve(body.audio_ref, principal=principal)
             range_ = None
@@ -307,6 +315,16 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
                 )
             run = analyses.get(created["analysis_id"], principal=principal)
             if run["status"] in ("succeeded", "partial"):
+                if run["profile"] == "environment":
+                    env_facts = analysis_worker.load_environment_facts(conn, created["analysis_id"])
+                    if env_facts is not None:
+                        return {
+                            "analysis_id": created["analysis_id"],
+                            "revision": run["revision"],
+                            "profile": "environment",
+                            "state": "ready",
+                            "environment": env_facts,
+                        }
                 facts = analysis_worker.load_facts(conn, created["analysis_id"])
                 if facts is not None:
                     return projections.evidence_overview(
@@ -317,6 +335,16 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         # 已完成幂等任务返回概览（ready/partial），不再一律报 queued（上轮反例）
         run_now = analyses.get(created["analysis_id"], principal=principal)
         if run_now["status"] in ("succeeded", "partial"):
+            if run_now["profile"] == "environment":
+                env_facts = analysis_worker.load_environment_facts(conn, created["analysis_id"])
+                if env_facts is not None:
+                    return {
+                        "analysis_id": created["analysis_id"],
+                        "revision": run_now["revision"],
+                        "profile": "environment",
+                        "state": "ready",
+                        "environment": env_facts,
+                    }
             facts = analysis_worker.load_facts(conn, created["analysis_id"])
             if facts is not None:
                 return projections.evidence_overview(
@@ -364,6 +392,18 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             return {"analysis_id": analysis_id, "state": "cancelled"}
         if run["status"] not in ("succeeded", "partial"):
             return _error_response(409, "NOT_READY_YET", f"analysis is {run['status']}", retryable=True)
+        if run["profile"] == "environment":
+            env_facts = analysis_worker.load_environment_facts(conn, analysis_id)
+            if env_facts is None:
+                return _error_response(500, "FACTS_MISSING", "terminal environment run has no facts artifact")
+            audit(conn, principal=principal, action="get", object_id=analysis_id, decision="allow")
+            return {
+                "analysis_id": analysis_id,
+                "revision": run["revision"],
+                "profile": "environment",
+                "state": "ready",
+                "environment": env_facts,
+            }
         facts = analysis_worker.load_facts(conn, analysis_id)
         if facts is None:
             return _error_response(500, "FACTS_MISSING", "terminal run has no facts artifact")
@@ -387,6 +427,8 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             return {"analysis_id": analysis_id, "state": "cancelled"}
         if run["status"] not in ("succeeded", "partial"):
             return _error_response(409, "NOT_READY_YET", f"analysis is {run['status']}", retryable=True)
+        if run["profile"] == "environment":
+            return _error_response(422, "INVALID_PROFILE", "environment analysis has no prosody page")
         facts = analysis_worker.load_facts(conn, analysis_id)
         if facts is None:
             return _error_response(500, "FACTS_MISSING", "terminal run has no facts artifact")

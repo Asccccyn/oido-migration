@@ -14,6 +14,7 @@ FEATURE_FLAGS = (
     "ingest",
     "offline_analysis",
     "mcp_tools",
+    "environment_analysis",
 )
 
 

@@ -29,22 +29,41 @@ def token_from_env() -> Optional[str]:
     return os.environ.get("OIDO_AUTH_TOKEN") or None
 
 
+def siren_token_from_env() -> Optional[str]:
+    import os
+
+    return os.environ.get("OIDO_SIREN_AUTH_TOKEN") or None
+
+
 def _constant_time_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 
 
-def verify_bearer(header_value: Optional[str], expected_token: Optional[str]) -> str:
-    """校验 Authorization: Bearer <token>。返回 principal（当前单租户=token 绑定名）。"""
-    if not expected_token:
+def verify_bearer(
+    header_value: Optional[str],
+    expected_token: Optional[str],
+    extra_tokens: Optional[dict[str, Optional[str]]] = None,
+) -> str:
+    """校验 Authorization: Bearer <token>。按 token→principal 映射表返回对应主体。"""
+    token_map: dict[str, str] = {}
+    if expected_token:
+        token_map["est"] = expected_token
+    if extra_tokens:
+        for principal_name, tok in extra_tokens.items():
+            if tok:
+                token_map[principal_name] = tok
+    if not token_map:
         # 未配置 token：显式拒绝而不是"无鉴权放行"——服务本就默认不监听
         raise AuthError("auth_not_configured", "server has no auth token configured")
     if not header_value or not header_value.startswith("Bearer "):
         raise AuthError("unauthorized", "missing bearer token")
     provided = header_value[len("Bearer "):].strip()
-    if not provided or not _constant_time_eq(provided, expected_token):
+    if not provided:
         raise AuthError("unauthorized", "invalid token")
-    principal = "est"  # 本轮唯一内部调用方；多租户时改为 token→principal 映射表
-    return principal
+    for principal_name, secret in token_map.items():
+        if _constant_time_eq(provided, secret):
+            return principal_name
+    raise AuthError("unauthorized", "invalid token")
 
 
 def audit(conn: sqlite3.Connection, *, principal: str, action: str, object_id: str, decision: str) -> None:

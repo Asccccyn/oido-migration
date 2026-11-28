@@ -25,7 +25,7 @@ from oido.domain.states import (
     REASON_CODES, STAGE_STATES, IllegalTransition, is_terminal_job, job_transition,
 )
 
-PROFILES = ("prosody", "full_evidence", "conversation_fast", "inspect_range")
+PROFILES = ("prosody", "full_evidence", "conversation_fast", "inspect_range", "environment")
 
 
 class AnalysisError(Exception):
@@ -38,7 +38,10 @@ class AnalysisError(Exception):
 def _digest(payload: dict) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
-def _pipeline_version() -> str:
+def _pipeline_version(profile: str = "prosody") -> str:
+    if profile == "environment":
+        from oido.environment.detector import ENVIRONMENT_METHOD_VERSION
+        return ENVIRONMENT_METHOD_VERSION
     from oido.prosody.pipeline import PIPELINE_METHOD_VERSION
     return PIPELINE_METHOD_VERSION
 
@@ -91,8 +94,8 @@ class AnalysisService:
         # R6′（2026-10-23，她批 R6P 方案）：digest 纳入版本成分——pipeline 方法版本 +
         # 当前可信转写内容 hash（无转写=哨兵）。同源在新版本下产生新 digest=新分析，
         # 旧错误结果不再命中；操作幂等键语义不变（同键异 digest 仍 409，E11 反例保留）。
-        pipeline_version = _pipeline_version()
-        transcript_hash = _transcript_hash(self.conn, audio_id)
+        pipeline_version = _pipeline_version(profile)
+        transcript_hash = "environment-no-transcript" if profile == "environment" else _transcript_hash(self.conn, audio_id)
         request_payload = {"audio_id": audio_id, "profile": profile,
                            "range": range_, "budget": budget,
                            "pipeline_version": pipeline_version,
@@ -112,6 +115,15 @@ class AnalysisService:
         analysis_id = new_id("run")
         now = utc_now_rfc3339()
         try:
+            # P6（执行稿 §13.6/§13.9）：环境分析是低优先级可合并后台任务——
+            # 新窗口到达时取消同主体尚未开始的旧 queued 环境任务，不让后台窗口堆积挤占深听队列。
+            if profile == "environment":
+                self.conn.execute(
+                    """UPDATE analysis_runs
+                       SET status = 'cancelled', fencing_token = fencing_token + 1, updated_at = ?
+                       WHERE requested_by = ? AND profile = 'environment' AND status = 'queued'""",
+                    (now, requested_by),
+                )
             # S04：资产仍 active 作为 INSERT 的原子条件——创建与 owner 删除交错时
             # 不再产生"永远无法执行"的 queued 任务，而是规范 404
             cur = self.conn.execute(
