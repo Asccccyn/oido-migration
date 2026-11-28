@@ -222,7 +222,9 @@ def run_environment(
             cls_name = ev.cls
             extra: dict[str, Any] = {
                 "score": ev.max_score,
+                "score_kind": "raw_yamnet_frame_score",
                 "top_label": ev.top_label,
+                "top_mid": ev.top_mid,
                 "source": YAMNET_MODEL_ID,
             }
             if cls_name == "speech" and speaker_svc is not None:

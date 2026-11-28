@@ -69,10 +69,12 @@ class IngestService:
         content_sha256: Optional[str] = None,
         mime: Optional[str] = None,
         transcript: Optional[dict] = None,
+        retention: Optional[str] = None,
     ) -> dict:
         """受信导入：宿主（est）校验过读取权限后推送受限字节。
 
         transcript: {"text": str非空, "source": str, "source_revision": str|None}
+        retention: "standard"（正式长期资产）| "temporary"（短期环境观察窗口资产，D12）。
         """
         owner, opaque = parse_audio_ref(audio_ref)
         if owner != principal:
@@ -80,10 +82,18 @@ class IngestService:
             raise RefError("forbidden", "cannot ingest into another owner's namespace", 403)
         if not data:
             raise RefError("invalid_input", "empty audio payload")
+        effective_retention = retention
+        if effective_retention is None:
+            effective_retention = "temporary" if (owner == "siren" and opaque.startswith("env_")) else "standard"
+        if effective_retention not in ("standard", "temporary"):
+            raise RefError("invalid_input", f"bad retention: {effective_retention!r}")
+        if owner == "siren" and opaque.startswith("env_"):
+            # D12 硬不变量：通话环境窗口资产永远走短期 temporary，不得混入正式长期资产
+            effective_retention = "temporary"
         actual_sha = hashlib.sha256(data).hexdigest()
         kind = OWNER_ORIGIN_KIND[owner]
         existing = self.conn.execute(
-            "SELECT og.audio_id, aa.sha256 FROM audio_origins og "
+            "SELECT og.audio_id, aa.sha256, aa.lifecycle FROM audio_origins og "
             "JOIN audio_assets aa ON aa.audio_id = og.audio_id "
             "WHERE og.origin_kind = ? AND og.external_id = ?",
             (kind, opaque),
@@ -110,6 +120,7 @@ class IngestService:
             data=data,
             source_kind="external_import",
             mime=mime,
+            retention=effective_retention,
             origin={
                 "kind": kind,
                 "external_id": opaque,

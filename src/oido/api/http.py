@@ -62,7 +62,16 @@ class AnalyzeIn(BaseModel):
     profile: str = "prosody"
     range_ms: Optional[list[int]] = None
     idempotency_key: Optional[str] = None
+    scope_key: Optional[str] = None
     wait_ms: int = 0
+
+
+class CancelByKeyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: Optional[str] = None
+    scope_key: Optional[str] = None
+    audio_ref: Optional[str] = None
+    purge_temporary: bool = True
 
 
 def _error_response(status: int, code: str, message: str, retryable: Optional[bool] = None):
@@ -181,6 +190,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         ref = request.headers.get("x-oido-audio-ref", "")
         sha = request.headers.get("x-oido-content-sha256") or None
         mime = request.headers.get("x-oido-mime") or None
+        retention = request.headers.get("x-oido-retention") or None
         data = bytearray()
         async for chunk in request.stream():
             if len(data) + len(chunk) > 60 * 1024 * 1024:
@@ -189,7 +199,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         try:
             result = ingest.ingest(
                 principal=principal, audio_ref=ref, data=data,
-                content_sha256=sha, mime=mime,
+                content_sha256=sha, mime=mime, retention=retention,
             )
             audit(conn, principal=principal, action="ingest", object_id=result["audio_id"], decision="allow")
             return result
@@ -286,7 +296,13 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             created = analyses.create(
                 audio_id=audio_id, profile=body.profile, requested_by=principal,
                 idempotency_key=body.idempotency_key, range_=range_,
+                scope_key=body.scope_key,
             )
+            superseded_audio_ids = created.get("superseded_audio_ids") or []
+            if superseded_audio_ids and assets is not None:
+                assets.purge_temporary_assets(
+                    owner=principal, audio_ids=superseded_audio_ids, only_terminal=True
+                )
             audit(conn, principal=principal, action="analyze", object_id=created["analysis_id"], decision="allow")
         except RefError as exc:
             audit(conn, principal=principal, action="analyze", object_id=body.audio_ref, decision="deny")
@@ -375,6 +391,52 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         # commit 已先行则如实报 succeeded（cancelled=false），不谎报取消成功
         final = analyses.get(analysis_id, principal=principal)["status"]
         return {"analysis_id": analysis_id, "status": final, "cancelled": final == "cancelled"}
+
+    @app.post("/v1/analyses:cancel-by-key")
+    async def cancel_analysis_by_key(body: CancelByKeyIn, request: Request):
+        """D12：在客户端尚未拿到 analysis_id 时，按稳定 idempotency_key / scope_key / audio_ref 原子取消并回收短期环境资产。"""
+        principal = await principal_of(request)
+        if conn is None or analyses is None:
+            return _error_response(503, "NOT_READY", "storage not attached")
+        if not body.idempotency_key and not body.scope_key and not body.audio_ref:
+            return _error_response(422, "INVALID_INPUT", "idempotency_key, scope_key, or audio_ref required")
+        result = {"matched": 0, "cancelled_ids": [], "audio_ids": []}
+        if body.idempotency_key or body.scope_key:
+            try:
+                result = analyses.cancel_by_key(
+                    principal=principal,
+                    idempotency_key=body.idempotency_key,
+                    scope_key=body.scope_key,
+                )
+            except AnalysisError as exc:
+                return _error_response(exc.http_status, exc.code, str(exc))
+        extra_audio_ids = list(result["audio_ids"])
+        if body.audio_ref and ingest is not None:
+            try:
+                resolved_aid = ingest.resolve(body.audio_ref, principal=principal)
+                if resolved_aid not in extra_audio_ids:
+                    extra_audio_ids.append(resolved_aid)
+            except RefError:
+                pass
+        purged = 0
+        if body.purge_temporary and assets is not None and extra_audio_ids:
+            # request_delete 内部先原子取消所有 queued/running 任务，再删除原音与解码变体
+            purge_res = assets.purge_temporary_assets(
+                owner=principal, audio_ids=extra_audio_ids, only_terminal=False
+            )
+            purged = purge_res["purged"]
+        audit(
+            conn,
+            principal=principal,
+            action="cancel_by_key",
+            object_id=body.idempotency_key or body.scope_key or body.audio_ref or "-",
+            decision="allow",
+        )
+        return {
+            "matched": result["matched"],
+            "cancelled_ids": result["cancelled_ids"],
+            "purged_temporary_assets": purged,
+        }
 
     @app.get("/v1/analyses/{analysis_id}")
     async def get_overview(analysis_id: str, request: Request):
@@ -546,6 +608,10 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         principal = await principal_of(request)
         if conn is None or variants is None or ingest is None or objects is None:
             return _error_response(503, "NOT_READY", "storage not attached")
+        # D17：模板写权按主体隔离——仅宿主本人面（est）可登记/改写声纹，通话管道（siren）只读核验
+        if principal != "est":
+            audit(conn, principal=principal, action="speakers.enroll", object_id=speaker_id, decision="deny")
+            return _error_response(403, "FORBIDDEN", "only owner host principal may enroll speaker voiceprints")
         if not speaker_id or len(speaker_id) > 64 or not all(c.isalnum() or c in "_-" for c in speaker_id):
             return _error_response(422, "INVALID_INPUT", "speaker_id must be 1-64 alphanumeric/_/- chars")
         from oido.environment.speaker_verify import SpeakerVoiceprintService
@@ -593,13 +659,16 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
                 display_name=display_name,
                 samples=samples,
                 sr=int(sr),
+                owner_principal=principal,
                 source_ref=source_ref,
                 append=append,
             )
         except RuntimeError as exc:
             return _error_response(503, "MODEL_UNAVAILABLE", str(exc))
         except ValueError as exc:
-            return _error_response(422, "AUDIO_TOO_SHORT", str(exc))
+            msg = str(exc)
+            code = "NON_SPEECH_AUDIO" if msg.startswith("NON_SPEECH_AUDIO") else "AUDIO_TOO_SHORT"
+            return _error_response(422, code, msg)
         audit(conn, principal=principal, action="speakers.enroll", object_id=speaker_id, decision="allow")
         return enrolled
 
@@ -608,6 +677,9 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         principal = await principal_of(request)
         if conn is None:
             return _error_response(503, "NOT_READY", "storage not attached")
+        if principal != "est":
+            audit(conn, principal=principal, action="speakers.delete", object_id=speaker_id, decision="deny")
+            return _error_response(403, "FORBIDDEN", "only owner host principal may delete speaker voiceprints")
         from oido.environment.speaker_verify import SpeakerVoiceprintService
 
         deleted = SpeakerVoiceprintService(conn).delete(speaker_id)
@@ -619,8 +691,18 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         principal = await principal_of(request)
         if conn is None:
             return _error_response(503, "NOT_READY", "storage not attached")
-        from oido.environment.speaker_verify import DEFAULT_VERIFY_THRESHOLD, SpeakerVoiceprintService
+        from oido.environment.speaker_verify import (
+            DEFAULT_VERIFY_THRESHOLD,
+            MIN_VERIFY_ACTIVE_MS,
+            SPEAKER_MODEL_ID,
+            SpeakerVoiceprintService,
+            VerifyResult,
+            extract_speaker_embedding,
+            speaker_model_available,
+        )
         import io
+        import threading
+        import numpy as np
         import soundfile as sf
 
         speaker_id = request.query_params.get("speaker_id") or "owner"
@@ -635,9 +717,77 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             samples, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
         except Exception as exc:
             return _error_response(422, "DECODE_FAILED", f"cannot decode audio: {exc}")
-        result = SpeakerVoiceprintService(conn).verify(
-            samples=samples, sr=int(sr), speaker_id=speaker_id, threshold=threshold
-        )
+
+        # D17：主线程只读 SQLite 模板快照，CPU 推理移出 asyncio 事件循环（不阻塞 /health），
+        # 并监听客户端断连信号在滑窗间及时中止计算。
+        svc = SpeakerVoiceprintService(conn)
+        if not speaker_model_available():
+            result = VerifyResult("unavailable", None, None, threshold, speaker_id, SPEAKER_MODEL_ID, reason="model_unavailable")
+        else:
+            tpl = svc.get_template(speaker_id)
+            if tpl is None:
+                result = VerifyResult("no_enrollment", None, None, threshold, speaker_id, SPEAKER_MODEL_ID, reason="no_enrollment")
+            elif tpl["model_id"] != SPEAKER_MODEL_ID:
+                result = VerifyResult(
+                    "unavailable", None, None, threshold, speaker_id, SPEAKER_MODEL_ID,
+                    template_owner=tpl["owner_principal"], template_sample_count=tpl["sample_count"],
+                    reason="model_version_mismatch",
+                )
+            else:
+                cancel_event = threading.Event()
+                infer_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        extract_speaker_embedding,
+                        samples,
+                        int(sr),
+                        min_active_ms=MIN_VERIFY_ACTIVE_MS,
+                        cancel_event=cancel_event,
+                    )
+                )
+                try:
+                    while not infer_task.done():
+                        if await request.is_disconnected():
+                            cancel_event.set()
+                            break
+                        try:
+                            await asyncio.wait_for(asyncio.shield(infer_task), timeout=0.05)
+                        except asyncio.TimeoutError:
+                            continue
+                    probe, meta = await infer_task
+                except asyncio.CancelledError:
+                    cancel_event.set()
+                    raise
+                audio_dur = int(meta.get("audio_duration_ms", 0))
+                active_ms = int(meta.get("effective_speech_ms", 0))
+                if meta.get("reason") == "cancelled":
+                    result = VerifyResult(
+                        "cancelled", None, None, threshold, speaker_id, SPEAKER_MODEL_ID,
+                        audio_duration_ms=audio_dur, effective_speech_ms=active_ms,
+                        template_owner=tpl["owner_principal"], template_sample_count=tpl["sample_count"],
+                        reason="cancelled",
+                    )
+                elif probe is None:
+                    result = VerifyResult(
+                        "too_short", None, None, threshold, speaker_id, SPEAKER_MODEL_ID,
+                        audio_duration_ms=audio_dur, effective_speech_ms=active_ms,
+                        template_owner=tpl["owner_principal"], template_sample_count=tpl["sample_count"],
+                        reason=str(meta.get("reason") or "too_short"),
+                    )
+                else:
+                    score = float(np.dot(tpl["vector"], probe))
+                    matched = score >= threshold
+                    result = VerifyResult(
+                        status="matched" if matched else "bystander",
+                        matched=matched,
+                        score=score,
+                        threshold=threshold,
+                        speaker_id=speaker_id,
+                        model_id=SPEAKER_MODEL_ID,
+                        audio_duration_ms=audio_dur,
+                        effective_speech_ms=active_ms,
+                        template_owner=tpl["owner_principal"],
+                        template_sample_count=tpl["sample_count"],
+                    )
         audit(conn, principal=principal, action="speakers.verify", object_id=speaker_id, decision="allow")
         return result.to_dict()
 

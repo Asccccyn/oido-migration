@@ -286,3 +286,51 @@ class AssetService:
             self.conn.rollback()
             raise
         return "tombstoned"
+
+    def purge_temporary_assets(
+        self,
+        *,
+        owner: Optional[str] = None,
+        audio_ids: Optional[list[str]] = None,
+        max_age_seconds: int = 180,
+        only_terminal: bool = True,
+    ) -> dict:
+        """D12：回收短期环境资产（仅限 retention='temporary'，绝不碰正式 standard 资产）。
+
+        复用 request_delete 走完整引用/fence/原声/变体/墓碑生命周期。
+        """
+        params: list = []
+        clauses = ["aa.retention = 'temporary'", "aa.lifecycle IN ('active', 'deletion_requested')"]
+        if owner is not None:
+            clauses.append("aa.owner = ?")
+            params.append(owner)
+        if audio_ids is not None:
+            if not audio_ids:
+                return {"candidates": 0, "purged": 0}
+            marks = ",".join("?" for _ in audio_ids)
+            clauses.append(f"aa.audio_id IN ({marks})")
+            params.extend(audio_ids)
+        else:
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(seconds=max(0, max_age_seconds))
+            ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            clauses.append("aa.created_at <= ?")
+            params.append(cutoff)
+        if only_terminal:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM analysis_runs ar "
+                "WHERE ar.audio_id = aa.audio_id AND ar.status IN ('queued', 'running'))"
+            )
+        rows = self.conn.execute(
+            f"SELECT aa.audio_id, aa.owner FROM audio_assets aa WHERE {' AND '.join(clauses)}",
+            tuple(params),
+        ).fetchall()
+        purged = 0
+        for r in rows:
+            try:
+                state = self.request_delete(r["audio_id"], principal=r["owner"])
+                if state in ("tombstoned", "already_gone"):
+                    purged += 1
+            except AssetError:
+                continue
+        return {"candidates": len(rows), "purged": purged}

@@ -70,6 +70,7 @@ class AnalysisService:
         idempotency_key: Optional[str] = None,
         range_: Optional[dict] = None,
         budget: Optional[dict] = None,
+        scope_key: Optional[str] = None,
     ) -> dict:
         if profile not in PROFILES:
             raise AnalysisError("invalid_profile", f"unknown profile: {profile}", 422)
@@ -86,6 +87,8 @@ class AnalysisService:
         # R05：空/白字串幂等键统一按"无键"处理，杜绝唯一索引裸异常
         if idempotency_key is not None and not idempotency_key.strip():
             idempotency_key = None
+        if scope_key is not None:
+            scope_key = scope_key.strip() or None
         asset = self.conn.execute(
             "SELECT owner, lifecycle FROM audio_assets WHERE audio_id = ?", (audio_id,)
         ).fetchone()
@@ -99,7 +102,8 @@ class AnalysisService:
         request_payload = {"audio_id": audio_id, "profile": profile,
                            "range": range_, "budget": budget,
                            "pipeline_version": pipeline_version,
-                           "transcript_sha256": transcript_hash}
+                           "transcript_sha256": transcript_hash,
+                           **({"scope_key": scope_key} if scope_key is not None else {})}
         digest = _digest(request_payload)
         if idempotency_key:
             existing = self._find_by_key(requested_by, idempotency_key)
@@ -111,19 +115,38 @@ class AnalysisService:
                         "idempotency key reused with a different request",
                         409,
                     )
-                return {"analysis_id": existing["analysis_id"], "deduplicated": True}
+                return {"analysis_id": existing["analysis_id"], "deduplicated": True, "superseded_audio_ids": []}
         analysis_id = new_id("run")
         now = utc_now_rfc3339()
+        superseded_audio_ids: list[str] = []
         try:
-            # P6（执行稿 §13.6/§13.9）：环境分析是低优先级可合并后台任务——
-            # 新窗口到达时取消同主体尚未开始的旧 queued 环境任务，不让后台窗口堆积挤占深听队列。
+            # P6 + 复审 D12：环境分析合并必须按 (requested_by, scope_key) 隔离——
+            # 不同通话/采集代次绝不互相取消，同通话/采集代次内的新窗口才取代尚未开始的旧 queued 任务。
             if profile == "environment":
-                self.conn.execute(
-                    """UPDATE analysis_runs
-                       SET status = 'cancelled', fencing_token = fencing_token + 1, updated_at = ?
-                       WHERE requested_by = ? AND profile = 'environment' AND status = 'queued'""",
-                    (now, requested_by),
-                )
+                if scope_key is not None:
+                    sup_rows = self.conn.execute(
+                        """SELECT analysis_id, audio_id FROM analysis_runs
+                           WHERE requested_by = ? AND profile = 'environment' AND status = 'queued'
+                             AND json_extract(request_json, '$.scope_key') = ?""",
+                        (requested_by, scope_key),
+                    ).fetchall()
+                else:
+                    sup_rows = self.conn.execute(
+                        """SELECT analysis_id, audio_id FROM analysis_runs
+                           WHERE requested_by = ? AND profile = 'environment' AND status = 'queued'
+                             AND json_extract(request_json, '$.scope_key') IS NULL""",
+                        (requested_by,),
+                    ).fetchall()
+                if sup_rows:
+                    sup_ids = [r["analysis_id"] for r in sup_rows]
+                    superseded_audio_ids = sorted({r["audio_id"] for r in sup_rows if r["audio_id"] != audio_id})
+                    marks = ",".join("?" for _ in sup_ids)
+                    self.conn.execute(
+                        f"""UPDATE analysis_runs
+                            SET status = 'cancelled', fencing_token = fencing_token + 1, updated_at = ?
+                            WHERE analysis_id IN ({marks}) AND status = 'queued'""",
+                        (now, *sup_ids),
+                    )
             # S04：资产仍 active 作为 INSERT 的原子条件——创建与 owner 删除交错时
             # 不再产生"永远无法执行"的 queued 任务，而是规范 404
             cur = self.conn.execute(
@@ -156,8 +179,8 @@ class AnalysisService:
                     "idempotency key reused with a different request",
                     409,
                 )
-            return {"analysis_id": existing["analysis_id"], "deduplicated": True}
-        return {"analysis_id": analysis_id, "deduplicated": False}
+            return {"analysis_id": existing["analysis_id"], "deduplicated": True, "superseded_audio_ids": []}
+        return {"analysis_id": analysis_id, "deduplicated": False, "superseded_audio_ids": superseded_audio_ids}
 
     def _find_by_key(self, principal: str, key: str) -> Optional[sqlite3.Row]:
         return self.conn.execute(
@@ -428,6 +451,57 @@ class AnalysisService:
             self.conn.rollback()
             raise
         return {"analysis_id": analysis_id, "status": "cancelled", "idempotent": False}
+
+    def cancel_by_key(
+        self,
+        *,
+        principal: str,
+        idempotency_key: Optional[str] = None,
+        scope_key: Optional[str] = None,
+    ) -> dict:
+        """D12：在尚未拿到 analysis_id 前按稳定操作键或通话作用域原子取消（递增 fencing_token）。"""
+        if not idempotency_key and not scope_key:
+            raise AnalysisError("invalid_input", "idempotency_key or scope_key required", 422)
+        clauses = ["aa.owner = ?", "ar.requested_by = ?"]
+        params: list = [principal, principal]
+        if idempotency_key:
+            clauses.append("ar.idempotency_key = ?")
+            params.append(idempotency_key)
+        if scope_key:
+            clauses.append("json_extract(ar.request_json, '$.scope_key') = ?")
+            params.append(scope_key)
+        rows = self.conn.execute(
+            f"""SELECT ar.analysis_id, ar.audio_id, ar.status
+                FROM analysis_runs ar
+                JOIN audio_assets aa ON aa.audio_id = ar.audio_id
+                WHERE {' AND '.join(clauses)}""",
+            tuple(params),
+        ).fetchall()
+        cancelled_ids: list[str] = []
+        audio_ids: list[str] = []
+        now = utc_now_rfc3339()
+        try:
+            for r in rows:
+                audio_ids.append(r["audio_id"])
+                if not is_terminal_job(r["status"]):
+                    cur = self.conn.execute(
+                        """UPDATE analysis_runs SET status = 'cancelled',
+                           fencing_token = fencing_token + 1, updated_at = ?
+                           WHERE analysis_id = ? AND status NOT IN
+                             ('succeeded','partial','failed','cancelled')""",
+                        (now, r["analysis_id"]),
+                    )
+                    if cur.rowcount == 1:
+                        cancelled_ids.append(r["analysis_id"])
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {
+            "matched": len(rows),
+            "cancelled_ids": cancelled_ids,
+            "audio_ids": sorted(set(audio_ids)),
+        }
 
     # ── 读取（F03：删除后不可读）───────────────────────────────────────
     def get(self, analysis_id: str, *, principal: str) -> dict:
