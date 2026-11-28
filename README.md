@@ -1,5 +1,7 @@
 # oído
 
+- 2026-11-27（**本地验证，未部署**，代码 `9c6b220`，配套 Siren `265b43e` 与 estómago 语音升级 P6）：新增低优先级信号级环境观察 `profile="environment"`。新增 `environment_analysis` 特性开关（默认关闭）与 `OIDO_SIREN_AUTH_TOKEN`（`principal="siren"`，与 `est` 隔离）；实现纯 DSP 信号级检测器 `oido-env-signal-1`（`classifier_status="signal_level_only"`，检测持续背景与短突发精确起止毫秒，不含未验证的猫叫/交通等语义分类）；同主体排队环境任务自动合并，且执行器严格优先消费非环境深听作业，复用既有 claim/fencing/cancel 检查点。验证：`tests/test_environment_analysis.py` 3/3 通过；全套 pytest 307 通过 / 1 既有预存失败（`tests/security/test_fourth_reaudit_regressions.py::TestFourthReauditT02::test_cleanup_never_deletes_live_asset_object`，未触碰区域）；未切生产。
+
 - 2026-11-06~08（四仓复审三批，**已部署** `lifecycle-startup-20261107-621d710`，2026-11-07 G4 切换后由后续部署沿用）：RV03（`f88d6c0`）原子写临时文件受登记键约束（`<key>.tmp-*`），写前意图可枚举并回收自己的 .tmp（真实 fsync 后 SIGKILL 回归）；RV2-03（`85c613a`）执行器启动围栏终结上一进程遗留 queued/running（不重跑到 partial）；R3-V03（`621d710`）围栏在 uvicorn 接纳前同步完成——ready 后最早接纳的任务不再被围栏取消（真实 `python -m oido` 回归）。生产 8791 运行中、数据根/令牌不变。
 
 - 2026-10-27（**已部署并重启**，代码 `8d74ee1`，发布目录 `~/Projects/oido-releases/voice-backend-20261027`）：锁定异步分析/取消及声明开关清理后的四仓联合基线；原 LaunchAgent 已切至此目录，复用原虚拟环境、数据根、令牌与实际功能开关。8791 的 health/ready 为 200，数据库 v4；没有在部署验证中处理真人录音。回退资料：`~/Backups/pre-voice-backend-20261027-160943`。
