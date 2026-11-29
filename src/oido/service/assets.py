@@ -341,7 +341,9 @@ class AssetService:
                     purged += 1
             except AssetError:
                 continue
-        return {"candidates": len(rows), "purged": purged}
+        # C10：启动与周期清扫临时资产时一并物理清除已过期的去原音环境摘要行
+        pruned_summaries = self.prune_expired_environment_summaries() if audio_ids is None else 0
+        return {"candidates": len(rows), "purged": purged, "pruned_summaries": pruned_summaries}
 
     def _has_env_summary_table(self) -> bool:
         row = self.conn.execute(

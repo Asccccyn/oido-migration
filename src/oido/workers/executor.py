@@ -65,9 +65,10 @@ def run_forever(db_path, poll_interval: float = 0.5) -> None:
         print(f"[executor] startup fence terminated {fence_terminated} unfenced job(s) from previous process", flush=True)
     objects = ObjectStore(cfg.data_root)
     assets = AssetService(conn, objects)
-    # D12：启动恢复时同步清理上一进程遗留的短期环境资产（仅 retention='temporary'，不动正式资产）
+    # D12 + C10：启动恢复时同步清理上一进程遗留的短期环境资产与已过期环境摘要
     try:
         assets.purge_temporary_assets(max_age_seconds=0, only_terminal=True)
+        assets.prune_expired_environment_summaries()
     except Exception:
         pass
     analyses = AnalysisService(conn)
@@ -88,6 +89,7 @@ def run_forever(db_path, poll_interval: float = 0.5) -> None:
                 last_sweep = time.monotonic()
                 try:
                     assets.purge_temporary_assets(max_age_seconds=180, only_terminal=True)
+                    assets.prune_expired_environment_summaries()
                 except Exception:
                     pass
             if did is None:
