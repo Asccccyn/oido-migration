@@ -38,6 +38,9 @@ MIN_RMS = 1e-3               # ~ -60 dBFS 整段门限
 MAX_TONAL_RATIO = 0.80       # 单窄带频率能量占比 >80% 视为纯正弦/机械单音
 MIN_ENROLL_SPEECH_SCORE = 0.25
 DEFAULT_VERIFY_THRESHOLD = 0.42
+MAX_ATTRIBUTION_SAMPLES = 3 * SPEAKER_SR
+# Bridge typical short consonant closures while keeping distinct acoustic runs separate.
+ATTRIBUTION_PAUSE_MS = 80
 
 
 @dataclass
@@ -259,6 +262,112 @@ def extract_speaker_embedding(
         meta["reason"] = "embedding_degenerate"
         return None, meta
     return mean_emb / norm, meta
+
+
+def _change_candidates(block: np.ndarray) -> list[int]:
+    """Propose frame-aligned change points; identity is always checked on both sides."""
+    frame = FRAME_SAMPLES
+    frames = block[:len(block) // frame * frame].reshape(-1, frame)
+    power = np.abs(np.fft.rfft(frames * np.hanning(frame))) ** 2
+    edges = np.unique(np.rint(np.geomspace(2, power.shape[1] - 1, 25)).astype(int))
+    bands = np.stack([np.log(1e-7 + power[:, a:b].mean(axis=1)) for a, b in zip(edges, edges[1:])], axis=1)
+    bands -= bands.mean(axis=1, keepdims=True)
+    # Short-time spectral change is a location proposal, never an identity vote.
+    minimum = MIN_VERIFY_ACTIVE_MS // 20
+    scored = []
+    for i in range(minimum, len(frames) - minimum + 1):
+        before = bands[i - 4 : i].mean(axis=0)
+        after = bands[i : i + 4].mean(axis=0)
+        scored.append((float(np.linalg.norm(before - after)), i))
+    chosen = []
+    for _, i in sorted(scored, reverse=True):
+        if all(abs(i - old) >= 4 for old in chosen):
+            chosen.append(i)
+            if len(chosen) == 3:
+                break
+    return [i * frame for i in chosen]
+
+
+def attribute_speaker_ranges(
+    samples: np.ndarray,
+    sr: int,
+    template: np.ndarray,
+    threshold: float,
+    *,
+    cancel_event: threading.Event | None = None,
+    models_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Return evidence in absolute sample offsets within this 16 kHz request."""
+    if sr != SPEAKER_SR or samples.ndim != 1 or not 0 < len(samples) <= MAX_ATTRIBUTION_SAMPLES:
+        raise ValueError("invalid speaker range input")
+    n = len(samples)
+    if cancel_event is not None and cancel_event.is_set():
+        return {"reason": "cancelled"}
+    _, _, _, active = extract_active_audio(samples)
+    if not active:
+        return {"speaker_ranges": [{"from": 0, "to": n, "status": "quiet"}]}
+
+    # Use the existing acoustic activity intervals independently of the client's
+    # turn-ending VAD. Keep short within-syllable gaps together. A verifiable
+    # region never borrows voice from across a detectable break in speech.
+    bounds = [0]
+    for (_, last), (following, _) in zip(active, active[1:]):
+        if following - last >= ATTRIBUTION_PAUSE_MS:
+            bounds.append((last + following) * (sr // 1000) // 2)
+    bounds.append(n)
+    cache: dict[tuple[int, int], dict[str, Any]] = {}
+
+    def classify(start: int, end: int) -> dict[str, Any]:
+        if (start, end) not in cache:
+            probe, meta = extract_speaker_embedding(
+                samples[start:end], sr, models_dir=models_dir, cancel_event=cancel_event
+            )
+            result = {"from": start, "to": end, "status": "unknown"}
+            if probe is None:
+                result["reason"] = meta.get("reason") or "too_short"
+            else:
+                score = float(np.dot(template, probe))
+                result["status"] = "matched" if score >= threshold else "bystander"
+                result["score"] = round(score, 4)
+                result["speech_end"] = min(end, start + meta["active_intervals_ms"][-1][1] * (sr // 1000))
+            cache[start, end] = result
+        return cache[start, end]
+
+    def attribute(start: int, end: int) -> list[dict[str, Any]]:
+        support = sr * SHORT_VERIFY_WINDOW_MS // 1000
+        if end - start < 2 * support:
+            return [classify(start, end)]
+        first, last = classify(start, start + support), classify(end - support, end)
+        if {first["status"], last["status"]} != {"matched", "bystander"}:
+            return [classify(start, end)]
+        # Conflicting speaker evidence inside one uninterrupted run. Confirm both
+        # sides of a proposed split separately; never average across this change.
+        splits = []
+        for offset in _change_candidates(samples[start:end]):
+            left, right = classify(start, start + offset), classify(start + offset, end)
+            if left["status"] == first["status"] and right["status"] == last["status"]:
+                splits.append((abs(left["score"] - right["score"]), left, right))
+        if splits:
+            _, left, right = max(splits, key=lambda row: row[0])
+            return [left, right]
+        middle = ([{"from": first["to"], "to": last["from"], "status": "unknown", "reason": "speaker_change"}]
+                  if first["to"] < last["from"] else [])
+        return [first, *middle, last]
+
+    ranges = []
+    for left, right in zip(bounds, bounds[1:]):
+        # Bound compute even for direct callers; Siren normally sends shorter windows.
+        limit = SPEAKER_SR * 3 // 2
+        parts = (right - left + limit - 1) // limit
+        for index in range(parts):
+            if cancel_event is not None and cancel_event.is_set():
+                return {"reason": "cancelled"}
+            start = left + (right - left) * index // parts
+            end = left + (right - left) * (index + 1) // parts
+            ranges.extend(attribute(start, end))
+    if cancel_event is not None and cancel_event.is_set():
+        return {"reason": "cancelled"}
+    return {"speaker_ranges": ranges}
 
 
 class SpeakerVoiceprintService:

@@ -25,6 +25,8 @@ from oido.environment.sound_classifier import (
 from oido.environment.speaker_verify import (
     PREPROCESS_VERSION,
     SpeakerVoiceprintService,
+    attribute_speaker_ranges,
+    extract_active_audio,
     extract_speaker_embedding,
     speaker_model_available,
 )
@@ -156,6 +158,23 @@ def test_speaker_voiceprint_quality_gate_principal_and_cancel(tmp_path: Path, mo
     assert v_same["effective_speech_ms"] >= 400
     assert v_same["template_owner"] == "est"
 
+    # 通话按位置取证。已登记的长前缀不能让停顿后的 80ms 短音借到它的身份。
+    active, _, _, _ = extract_active_audio(speech)
+    candidate = np.concatenate([active[:16000], np.zeros(3200, dtype=np.float32), active[:1280]])
+    headers = {"Authorization": "Bearer siren-tok"}
+    ranged_url = "/v1/speakers/verify?range_evidence=1"
+    evidence = client.post(ranged_url, content=_make_wav_bytes(candidate), headers=headers)
+    assert evidence.status_code == 200
+    window = evidence.json()
+    assert window["status"] == "attributed" and window["sample_rate_hz"] == 16000
+    assert window["sample_count"] == len(candidate) and 0 < window["lookahead_samples"] < len(candidate)
+    regions = window["ranges"]
+    assert regions[0]["from"] == 0 and regions[-1]["to"] == len(candidate)
+    assert all(a["to"] == b["from"] for a, b in zip(regions, regions[1:]))
+    assert any(row["status"] == "matched" for row in regions)
+    assert regions[-1]["status"] == "unknown" and regions[-1]["reason"] == "active_speech_too_short"
+    assert client.post(ranged_url, content=_make_wav_bytes(candidate, sr=8000), headers=headers).status_code == 422
+
     # 6) 纯静音 + 极短 100ms 语音 → 活跃时长不足返回 too_short（不被静音凑长度）
     padded_short = np.concatenate([np.zeros(16000, dtype=np.float32), speech[:1600], np.zeros(16000, dtype=np.float32)])
     r_short = client.post(
@@ -172,6 +191,8 @@ def test_speaker_voiceprint_quality_gate_principal_and_cancel(tmp_path: Path, mo
     emb, meta = extract_speaker_embedding(speech, 16000, cancel_event=ev)
     assert emb is None
     assert meta["reason"] == "cancelled"
+    template = SpeakerVoiceprintService(conn).get_template("owner")["vector"]
+    assert attribute_speaker_ranges(candidate, 16000, template, 0.42, cancel_event=ev) == {"reason": "cancelled"}
 
     # 8) 追加与删除
     r_app = client.post(
@@ -186,6 +207,27 @@ def test_speaker_voiceprint_quality_gate_principal_and_cancel(tmp_path: Path, mo
     assert r_del.status_code == 200
     assert r_del.json()["deleted"] is True
     conn.close()
+
+
+def test_attribution_corroborates_a_change_inside_one_continuous_sound(monkeypatch) -> None:
+    """Exercise boundary selection independently of speaker-model accuracy."""
+    from oido.environment import speaker_verify
+
+    class DistinguishableVoices:
+        def embed_chunk(self, pcm):
+            power = np.abs(np.fft.rfft(pcm)) ** 2
+            low = np.fft.rfftfreq(len(pcm), 1 / 16000) < 500
+            return np.array([1, 0] if power[low].sum() > power[~low].sum() else [0, 1], dtype=np.float32)
+
+    monkeypatch.setattr(speaker_verify, "_get_runtime", lambda _: DistinguishableVoices())
+    def tone(hz, samples):
+        return (0.2 * np.sin(2 * np.pi * hz * np.arange(samples) / 16000)).astype(np.float32)
+
+    left, right = tone(260, 10240), tone(930, 6400)
+    result = attribute_speaker_ranges(np.concatenate([left, right]), 16000, np.array([1, 0]), 0.42)
+    assert [(r["from"], r["to"], r["status"]) for r in result["speaker_ranges"]] == [
+        (0, len(left), "matched"), (len(left), len(left) + len(right), "bystander")
+    ]
 
 
 def test_environment_detector_uses_yamnet_and_relabels_bystander_speech(tmp_path: Path) -> None:

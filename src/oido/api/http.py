@@ -700,6 +700,9 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         from oido.environment.speaker_verify import (
             DEFAULT_VERIFY_THRESHOLD,
             MIN_VERIFY_ACTIVE_MS,
+            MAX_ATTRIBUTION_SAMPLES,
+            SPEAKER_SR,
+            attribute_speaker_ranges,
             SHORT_VERIFY_WINDOW_MS,
             SPEAKER_MODEL_ID,
             SpeakerVoiceprintService,
@@ -713,6 +716,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         import soundfile as sf
 
         speaker_id = request.query_params.get("speaker_id") or "owner"
+        ranged = request.query_params.get("range_evidence") == "1"
         try:
             threshold = float(request.query_params.get("threshold") or DEFAULT_VERIFY_THRESHOLD)
         except ValueError:
@@ -724,6 +728,9 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             samples, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
         except Exception as exc:
             return _error_response(422, "DECODE_FAILED", f"cannot decode audio: {exc}")
+
+        if ranged and (int(sr) != SPEAKER_SR or samples.ndim != 1 or not 0 < len(samples) <= MAX_ATTRIBUTION_SAMPLES):
+            return _error_response(422, "INVALID_INPUT", "range evidence requires a bounded 16 kHz mono slice")
 
         # D17：主线程只读 SQLite 模板快照，CPU 推理移出 asyncio 事件循环（不阻塞 /health），
         # 并监听客户端断连信号在滑窗间及时中止计算。
@@ -742,15 +749,16 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
                 )
             else:
                 cancel_event = threading.Event()
-                infer_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        extract_speaker_embedding,
-                        samples,
-                        int(sr),
-                        min_active_ms=MIN_VERIFY_ACTIVE_MS,
-                        cancel_event=cancel_event,
+                def infer():
+                    if ranged:
+                        return None, attribute_speaker_ranges(
+                            samples, int(sr), tpl["vector"], threshold, cancel_event=cancel_event
+                        )
+                    return extract_speaker_embedding(
+                        samples, int(sr), min_active_ms=MIN_VERIFY_ACTIVE_MS, cancel_event=cancel_event
                     )
-                )
+
+                infer_task = asyncio.create_task(asyncio.to_thread(infer))
                 try:
                     while not infer_task.done():
                         if await request.is_disconnected():
@@ -776,6 +784,13 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
                         template_owner=tpl["owner_principal"], template_sample_count=tpl["sample_count"],
                         reason="cancelled",
                     )
+                elif ranged:
+                    audit(conn, principal=principal, action="speakers.verify", object_id=speaker_id, decision="allow")
+                    return {
+                        "status": "attributed", "model_id": SPEAKER_MODEL_ID, "sample_rate_hz": int(sr),
+                        "sample_count": len(samples), "ranges": meta["speaker_ranges"],
+                        "lookahead_samples": SPEAKER_SR * MIN_VERIFY_ACTIVE_MS // 1000,
+                    }
                 elif probe is None:
                     result = VerifyResult(
                         "too_short", None, None, threshold, speaker_id, SPEAKER_MODEL_ID,
