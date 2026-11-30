@@ -1,5 +1,7 @@
 # oído
 
+- 2026-11-29（**已部署并重启**，太平洋时间 19:13 验收，代码 `cf9eb63`，发布目录 `~/Projects/oido-releases/joint-20261129-cf9eb63`，库 v6）：上线 `POST /v1/speakers/verify?range_evidence=1` 逐段采样归属与过期环境摘要清扫（C10）。LaunchAgent `com.charstarearth.oido` 运行于 `127.0.0.1:8791`，`/health/ready` 返回 `ready`（`db: true`、`ingest: true`、`offline_analysis: true`、`environment_analysis: false`）；`audio_assets` 25 行、`speaker_voiceprints` 0 行（本人声纹模板待录入，独立只读 `OIDO_SIREN_AUTH_TOKEN` 待建库后与 Siren 配套接通）。切前备份 `~/Backups/joint-voice-20261129-1910/`。
+
 - 2026-11-30（上海，本地候选）通话声纹核验支持 `POST /v1/speakers/verify?range_evidence=1`。提交最长 3 秒的 16 kHz 单声道切片，返回相对本次请求起点的连续半开采样区间、采样总数及右侧需保留的采样数。区间可为 `matched`、`bystander`、`unknown` 或 `quiet`。短音与模糊边界保留不确定性。请求使用现有本地模板和 WeSpeaker，不写模板。普通核验沿用原回应格式。
 
 - 2026-11-28（**已部署并重启**，太平洋时间 02:55 验收，代码 `c40e3dc` / 提交 `b23dd07`，发布目录 `~/Projects/oido-releases/joint-20261128-b23dd07`，库 v5）：配套 Siren `joint-20261128-3d097e9` 与 estómago `joint-20261128-c98b8c74` 首位切服。发布包附带经 `MANIFEST.json` SHA-256 核验的 `yamnet.onnx`/`wespeaker.onnx` 与既有 `.venv` 软链；LaunchAgent `com.charstarearth.oido` 启动于 `127.0.0.1:8791`，`/health/live` 与 `/health/ready` 200（`environment_analysis: false`，沿用既有令牌与数据根），库自 v4 迁至 v5（`audio_assets` 24 行不变、`speaker_voiceprints` 0 行）。切前备份 `~/Backups/joint-siren-calendar-20261128-021135`。
