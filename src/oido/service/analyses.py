@@ -470,17 +470,18 @@ class AnalysisService:
         if scope_key:
             clauses.append("json_extract(ar.request_json, '$.scope_key') = ?")
             params.append(scope_key)
-        rows = self.conn.execute(
-            f"""SELECT ar.analysis_id, ar.audio_id, ar.status
-                FROM analysis_runs ar
-                JOIN audio_assets aa ON aa.audio_id = ar.audio_id
-                WHERE {' AND '.join(clauses)}""",
-            tuple(params),
-        ).fetchall()
         cancelled_ids: list[str] = []
         audio_ids: list[str] = []
         now = utc_now_rfc3339()
         try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            rows = self.conn.execute(
+                f"""SELECT ar.analysis_id, ar.audio_id, ar.status
+                    FROM analysis_runs ar
+                    JOIN audio_assets aa ON aa.audio_id = ar.audio_id
+                    WHERE {' AND '.join(clauses)}""",
+                tuple(params),
+            ).fetchall()
             for r in rows:
                 audio_ids.append(r["audio_id"])
                 if not is_terminal_job(r["status"]):

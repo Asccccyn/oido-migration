@@ -37,6 +37,12 @@ class AssetService:
         self.conn = conn
         self.objects = objects
 
+    def temporary_ref_cancelled(self, owner: str, origin_kind: str, external_id: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM temporary_ref_cancellations WHERE owner=? AND origin_kind=? AND external_id=?",
+            (owner, origin_kind, external_id),
+        ).fetchone() is not None
+
     def register_upload(
         self,
         *,
@@ -79,6 +85,13 @@ class AssetService:
             sha = self.objects.put_bytes(key, data)
             now = utc_now_rfc3339()
             # 审计 F05：多语句写库全程带回滚
+            self.conn.execute("BEGIN IMMEDIATE")
+            # The upload intent and file may already exist when a cancellation
+            # commits on another connection. Check the reference under the
+            # same write transaction that would make the asset readable.
+            if retention == "temporary" and origin and origin.get("external_id") and self.temporary_ref_cancelled(
+                    owner, origin.get("kind", "direct_upload"), origin["external_id"]):
+                raise AssetError("asset_tombstoned", "this temporary audio reference was cancelled")
             self.conn.execute(
                 """INSERT INTO audio_assets
                    (audio_id, owner, scope, source_kind, original_object_key, sha256, bytes,
@@ -188,22 +201,30 @@ class AssetService:
             raise AssetError("not_visible", "audio not found")
         return dict(row)
 
-    def request_delete(self, audio_id: str, *, principal: str) -> str:
-        """owner 删除。幂等；IO 失败不丢意图。"""
-        row = self.conn.execute(
-            "SELECT * FROM audio_assets WHERE audio_id = ?", (audio_id,)
-        ).fetchone()
-        if row is None:
-            return "already_gone"
-        if row["owner"] != principal:
-            raise AssetError("forbidden", "not owner")
-        if row["lifecycle"] in ("purged", "tombstoned"):
-            return "already_gone"
-
+    def request_delete(self, audio_id: str, *, principal: str, only_terminal: bool = False) -> str:
+        """owner 删除。按作业/周期回收短期资产时，不取消其他活跃作业。"""
         # ── 第 1 步：意图先持久化（F02：此后任何失败都不回滚删除）──────────
-        if row["lifecycle"] == "active":
-            asset_transition("active", "deletion_requested")
         try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self.conn.execute("SELECT * FROM audio_assets WHERE audio_id = ?", (audio_id,)).fetchone()
+            if row is None:
+                self.conn.commit()
+                return "already_gone"
+            if row["owner"] != principal:
+                raise AssetError("forbidden", "not owner")
+            if row["lifecycle"] in ("purged", "tombstoned"):
+                self.conn.commit()
+                return "already_gone"
+            if only_terminal and self.conn.execute(
+                    "SELECT 1 FROM analysis_runs WHERE audio_id=? AND status IN ('queued','running') LIMIT 1",
+                    (audio_id,)).fetchone():
+                # AnalysisService.create checks active lifecycle atomically.
+                # A competing valid job either committed first (retain) or
+                # observes the deletion intent and cannot create a new job.
+                self.conn.commit()
+                return "retained_in_use"
+            if row["lifecycle"] == "active":
+                asset_transition("active", "deletion_requested")
             self.conn.execute(
                 "UPDATE audio_assets SET lifecycle = 'deletion_requested', deleted_at = ? WHERE audio_id = ?",
                 (utc_now_rfc3339(), audio_id),
@@ -336,7 +357,7 @@ class AssetService:
         purged = 0
         for r in rows:
             try:
-                state = self.request_delete(r["audio_id"], principal=r["owner"])
+                state = self.request_delete(r["audio_id"], principal=r["owner"], only_terminal=only_terminal)
                 if state in ("tombstoned", "already_gone"):
                     purged += 1
             except AssetError:
@@ -426,9 +447,11 @@ class AssetService:
             (now,),
         )
         row = self.conn.execute(
-            """SELECT analysis_id, owner, revision, payload_json, expires_at
-               FROM environment_evidence_summaries
-               WHERE analysis_id = ? AND owner = ? AND expires_at > ?""",
+            """SELECT s.analysis_id, s.owner, s.revision, s.payload_json, s.expires_at, aa.lifecycle
+               FROM environment_evidence_summaries s
+               LEFT JOIN analysis_runs ar ON ar.analysis_id=s.analysis_id
+               LEFT JOIN audio_assets aa ON aa.audio_id=ar.audio_id AND aa.owner=s.owner
+               WHERE s.analysis_id = ? AND s.owner = ? AND s.expires_at > ?""",
             (analysis_id, principal, now),
         ).fetchone()
         self.conn.commit()
@@ -446,7 +469,9 @@ class AssetService:
             "revision": int(row["revision"]),
             "profile": "environment",
             "state": "ready",
-            "raw_audio_purged": True,
+            # The analysis is ready even if its physical deletion is still
+            # pending. Only the canonical asset terminal state proves purge.
+            "raw_audio_purged": row["lifecycle"] in ("tombstoned", "purged"),
             "expires_at": row["expires_at"],
             "environment": env_facts,
         }

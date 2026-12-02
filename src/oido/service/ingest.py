@@ -60,6 +60,47 @@ class IngestService:
             raise RefError("not_visible", str(exc), 404) from exc
         return row["audio_id"]
 
+    def _reference_asset(self, owner: str, opaque: str):
+        return self.conn.execute(
+            "SELECT aa.audio_id, aa.sha256, aa.lifecycle, aa.retention FROM audio_origins og "
+            "JOIN audio_assets aa ON aa.audio_id=og.audio_id "
+            "WHERE aa.owner=? AND og.origin_kind=? AND og.external_id=?",
+            (owner, OWNER_ORIGIN_KIND[owner], opaque),
+        ).fetchone()
+
+    def cancel_temporary_ref(self, audio_ref: str, *, principal: str) -> Optional[str]:
+        """Resolve a temporary cancellation target, or fence a not-yet-
+        committed upload. Standard assets never enter this deletion path."""
+        owner, opaque = parse_audio_ref(audio_ref)
+        if owner != principal:
+            raise RefError("not_visible", "audio not found", 404)
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            row = self._reference_asset(owner, opaque)
+            if row is None:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO temporary_ref_cancellations VALUES(?,?,?,?)",
+                    (owner, OWNER_ORIGIN_KIND[owner], opaque, utc_now_rfc3339()),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return row["audio_id"] if row is not None and row["retention"] == "temporary" else None
+
+    def temporary_ref_state(self, audio_ref: str, *, principal: str) -> str:
+        """Positive proof is tied to this exact reference, not a purge count."""
+        owner, opaque = parse_audio_ref(audio_ref)
+        if owner != principal:
+            raise RefError("not_visible", "audio not found", 404)
+        row = self._reference_asset(owner, opaque)
+        if row is None:
+            return "cancelled_before_ingest" if self.assets.temporary_ref_cancelled(owner, OWNER_ORIGIN_KIND[owner], opaque) else "unknown"
+        if row["retention"] != "temporary":
+            return "not_temporary"
+        return {"active": "retained", "deletion_requested": "pending_cleanup",
+                "tombstoned": "purged", "purged": "purged"}[row["lifecycle"]]
+
     def ingest(
         self,
         *,
@@ -92,12 +133,7 @@ class IngestService:
             effective_retention = "temporary"
         actual_sha = hashlib.sha256(data).hexdigest()
         kind = OWNER_ORIGIN_KIND[owner]
-        existing = self.conn.execute(
-            "SELECT og.audio_id, aa.sha256, aa.lifecycle FROM audio_origins og "
-            "JOIN audio_assets aa ON aa.audio_id = og.audio_id "
-            "WHERE og.origin_kind = ? AND og.external_id = ?",
-            (kind, opaque),
-        ).fetchone()
+        existing = self._reference_asset(owner, opaque)
         if existing is not None:
             if existing["lifecycle"] in ("tombstoned", "purged"):
                 raise RefError("asset_tombstoned", "this audio reference has been deleted", 410)
@@ -111,6 +147,9 @@ class IngestService:
                 )
             return {"audio_id": existing["audio_id"], "deduplicated": True}
 
+        if effective_retention == "temporary" and self.assets.temporary_ref_cancelled(owner, kind, opaque):
+            raise RefError("asset_tombstoned", "this temporary audio reference was cancelled", 410)
+
         if content_sha256 and content_sha256 != actual_sha:
             raise RefError("content_conflict", "declared digest does not match audio bytes", 409)
         if transcript is not None:
@@ -119,18 +158,19 @@ class IngestService:
             if not isinstance(transcript.get("source"), str) or not transcript["source"].strip():
                 raise RefError("invalid_input", "transcript.source is required")
 
-        registered = self.assets.register_upload(
-            owner=principal,
-            data=data,
-            source_kind="external_import",
-            mime=mime,
-            retention=effective_retention,
-            origin={
-                "kind": kind,
-                "external_id": opaque,
-                "provider_model_revision": None,
-            },
-        )
+        try:
+            registered = self.assets.register_upload(
+                owner=principal,
+                data=data,
+                source_kind="external_import",
+                mime=mime,
+                retention=effective_retention,
+                origin={"kind": kind, "external_id": opaque, "provider_model_revision": None},
+            )
+        except AssetError as exc:
+            if exc.code == "asset_tombstoned":
+                raise RefError(exc.code, str(exc), 410) from exc
+            raise
         audio_id = registered["audio_id"]
         if transcript is not None:
             # JV-Q1：入口已统一校验 text/source（上方 transcript is not None 分支），

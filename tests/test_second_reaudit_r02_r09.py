@@ -18,6 +18,7 @@ from oido.api.http import create_app
 from oido.config import OidoConfig
 from oido.environment.speaker_verify import MIN_ENROLL_ACTIVE_MS, MIN_VERIFY_ACTIVE_MS
 from oido.storage.db import migrate, open_db
+from oido.storage.objects import ObjectStore
 
 
 def _make_wav_bytes(samples: np.ndarray, sr: int = 16000) -> bytes:
@@ -180,7 +181,20 @@ def test_r09_temporary_environment_summary_survives_raw_audio_purge_within_ttl_t
         assert ana_body["environment"]["method"]
         assert ana_body["environment"]["model_version"]
 
-        # 2) 消费后立刻 DELETE 原音：原音与解码变体必须物理删除，/v1/audio/{id} 立刻 404
+        # 2) 删除意图先提交；在原音清理故障尚未恢复时，摘要仍是真实的
+        # 分析结果，但不能宣称原音已物理删除。
+        delete_object=ObjectStore.delete
+        def fail_original(self,key):
+            if key==f'originals/{audio_id}': raise OSError('synthetic temporary cleanup failure')
+            return delete_object(self,key)
+        monkeypatch.setattr(ObjectStore,'delete',fail_original)
+        pending=client.delete(f'/v1/audio/{audio_id}',headers={'Authorization':'Bearer siren-tok'})
+        assert pending.json()['lifecycle']=='deletion_requested_pending_cleanup'
+        before=client.get(f'/v1/analyses/{analysis_id}',headers={'Authorization':'Bearer siren-tok'})
+        assert before.status_code==200 and before.json()['raw_audio_purged'] is False
+        assert (cfg.data_root/'originals'/audio_id).exists()
+        monkeypatch.setattr(ObjectStore,'delete',delete_object)
+        # 同键 DELETE 恢复后原音与解码变体须物理删除。
         deleted = client.delete(
             f"/v1/audio/{audio_id}",
             headers={"Authorization": "Bearer siren-tok"},

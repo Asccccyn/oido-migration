@@ -136,6 +136,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             "analysis_stages", "evidence_items", "artifacts",
             "idempotency_records", "deletion_tombstones", "acoustic_baselines",
             "access_audit", "orphan_objects", "audio_transcripts",
+            "temporary_ref_cancellations",
         )
         db_ok, reason = False, "no_storage"
         if conn is not None:
@@ -393,20 +394,29 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             except AnalysisError as exc:
                 return _error_response(exc.http_status, exc.code, str(exc))
         extra_audio_ids = list(result["audio_ids"])
-        if body.audio_ref and ingest is not None:
+        if body.audio_ref and body.purge_temporary and ingest is not None:
             try:
-                resolved_aid = ingest.resolve(body.audio_ref, principal=principal)
-                if resolved_aid not in extra_audio_ids:
+                resolved_aid = ingest.cancel_temporary_ref(body.audio_ref, principal=principal)
+                if resolved_aid and resolved_aid not in extra_audio_ids:
                     extra_audio_ids.append(resolved_aid)
             except RefError:
                 pass
         purged = 0
         if body.purge_temporary and assets is not None and extra_audio_ids:
-            # request_delete 内部先原子取消所有 queued/running 任务，再删除原音与解码变体
+            # A job/scope cancellation cannot destroy another active job on
+            # the same asset. Reference-only cancellation is an explicit
+            # whole-temporary-asset operation, like owner DELETE.
             purge_res = assets.purge_temporary_assets(
-                owner=principal, audio_ids=extra_audio_ids, only_terminal=False
+                owner=principal, audio_ids=extra_audio_ids,
+                only_terminal=bool(body.idempotency_key or body.scope_key),
             )
             purged = purge_res["purged"]
+        ref_state = None
+        if body.audio_ref and body.purge_temporary and ingest is not None:
+            try:
+                ref_state = ingest.temporary_ref_state(body.audio_ref, principal=principal)
+            except RefError:
+                pass
         audit(
             conn,
             principal=principal,
@@ -418,6 +428,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
             "matched": result["matched"],
             "cancelled_ids": result["cancelled_ids"],
             "purged_temporary_assets": purged,
+            **({"temporary_audio_state": ref_state} if ref_state is not None else {}),
         }
 
     @app.get("/v1/analyses/{analysis_id}")
