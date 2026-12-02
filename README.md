@@ -2,6 +2,8 @@
 
 - 2026-12-02 05:25 PST 生产配置已启用 `environment_analysis`。运行包 `joint-20261129-cf9eb63` 以独立 Siren 身份接收通话环境窗口；就绪接口实测开关为 true。Siren 经正式接口用合成输入完成 `yamnet-onnx-v1` 分析，临时原音已清理，26 个既有标准音频资产的记录键已核对。切前备份和回执在 `~/Backups/call-audio-20261202-d67141c1-36aac21/`。
 
+- 2026-12-02（本地开发基线，待发布）· `e01c6ff` 使环境分析取消与已删除音频重放成为终态（`src/oido/api/http.py`、`src/oido/service/ingest.py` 及单测 `tests/unit/test_environment_cancel_terminal.py`）。现役生产进程（PID `68206`，端口 `8791`）仍运行 `joint-20261129-cf9eb63`（库 v6）。
+
 - 2026-11-29（**已部署并重启**，太平洋时间 19:13 验收，代码 `cf9eb63`，发布目录 `~/Projects/oido-releases/joint-20261129-cf9eb63`，库 v6）：上线 `POST /v1/speakers/verify?range_evidence=1` 逐段采样归属与过期环境摘要清扫（C10）。LaunchAgent `com.charstarearth.oido` 运行于 `127.0.0.1:8791`，`/health/ready` 返回 `ready`（`db: true`、`ingest: true`、`offline_analysis: true`、`environment_analysis: false`）；`audio_assets` 25 行、`speaker_voiceprints` 0 行（本人声纹模板待录入，独立只读 `OIDO_SIREN_AUTH_TOKEN` 待建库后与 Siren 配套接通）。切前备份 `~/Backups/joint-voice-20261129-1910/`。
 
 - 2026-11-30（上海，本地候选）通话声纹核验支持 `POST /v1/speakers/verify?range_evidence=1`。提交最长 3 秒的 16 kHz 单声道切片，返回相对本次请求起点的连续半开采样区间、采样总数及右侧需保留的采样数。区间可为 `matched`、`bystander`、`unknown` 或 `quiet`。短音与模糊边界保留不确定性。请求使用现有本地模板和 WeSpeaker，不写模板。普通核验沿用原回应格式。
