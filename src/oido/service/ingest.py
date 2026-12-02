@@ -99,6 +99,10 @@ class IngestService:
             (kind, opaque),
         ).fetchone()
         if existing is not None:
+            if existing["lifecycle"] in ("tombstoned", "purged"):
+                raise RefError("asset_tombstoned", "this audio reference has been deleted", 410)
+            if existing["lifecycle"] == "deletion_requested":
+                raise RefError("deletion_pending", "this audio reference is pending deletion", 409)
             if existing["sha256"] != actual_sha or (content_sha256 and content_sha256 != actual_sha):
                 raise RefError(
                     "content_conflict",

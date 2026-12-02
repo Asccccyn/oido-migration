@@ -310,46 +310,28 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         except AnalysisError as exc:
             audit(conn, principal=principal, action="analyze", object_id=body.audio_ref, decision="deny")
             return _error_response(exc.http_status, exc.code, str(exc))
-        if body.wait_ms > 0:
-            # R6′（2026-10-23）：wait_ms 恢复真实等待上限——执行器线程在跑时轮询至期限，
-            # 到限未完成=返回票据（不再内联跑完 DSP）；无执行器（测试/MCP stdio）维持同步内联。
-            from oido.workers.executor import EXECUTOR_ACTIVE
-            if EXECUTOR_ACTIVE:
-                # RE-13a（2026-10-24 返修）：async 等待让出事件循环（上轮 time.sleep 阻塞
-                # 整个 ASGI——health/cancel 全被占住）
-                deadline = asyncio.get_running_loop().time() + body.wait_ms / 1000.0
-                while asyncio.get_running_loop().time() < deadline:
-                    if analyses.get(created["analysis_id"], principal=principal)["status"] in (
-                        "succeeded", "partial", "failed", "cancelled",
-                    ):
-                        break
-                    await asyncio.sleep(0.05)
-            else:
-                analysis_worker.process_one(
-                    conn=conn, analyses=analyses, variants=variants, ingest=ingest,
-                    objects=objects, analysis_id=created["analysis_id"],
-                )
-            run = analyses.get(created["analysis_id"], principal=principal)
-            if run["status"] in ("succeeded", "partial"):
-                if run["profile"] == "environment":
-                    env_facts = analysis_worker.load_environment_facts(conn, created["analysis_id"])
-                    if env_facts is not None:
-                        return {
-                            "analysis_id": created["analysis_id"],
-                            "revision": run["revision"],
-                            "profile": "environment",
-                            "state": "ready",
-                            "environment": env_facts,
-                        }
-                facts = analysis_worker.load_facts(conn, created["analysis_id"])
-                if facts is not None:
-                    return projections.evidence_overview(
-                        analysis_id=created["analysis_id"], revision=run["revision"], facts=facts)
-            if run["status"] == "failed":
-                return _error_response(422, "ANALYSIS_FAILED", run.get("error_code") or "pipeline_failed")
-        # RE-13d（2026-10-24 返修）：wait_ms=0（或等待提前完成）时按 DB 权威状态收口——
-        # 已完成幂等任务返回概览（ready/partial），不再一律报 queued（上轮反例）
-        run_now = analyses.get(created["analysis_id"], principal=principal)
+        analysis_id = created["analysis_id"]
+        try:
+            if body.wait_ms > 0:
+                from oido.workers.executor import EXECUTOR_ACTIVE
+                if EXECUTOR_ACTIVE:
+                    # 让事件循环能处理取消请求。到期仍未完成时按当前状态返回票据。
+                    deadline = asyncio.get_running_loop().time() + body.wait_ms / 1000.0
+                    while asyncio.get_running_loop().time() < deadline:
+                        if analyses.get(analysis_id, principal=principal)["status"] in (
+                            "succeeded", "partial", "failed", "cancelled",
+                        ):
+                            break
+                        await asyncio.sleep(0.05)
+                else:
+                    analysis_worker.process_one(
+                        conn=conn, analyses=analyses, variants=variants, ingest=ingest,
+                        objects=objects, analysis_id=analysis_id,
+                    )
+            run_now = analyses.get(analysis_id, principal=principal)
+        except AnalysisError as exc:
+            # cancel-by-key 可以在等待期间回收短期音频，后续读取即不再可见。
+            return _error_response(exc.http_status, exc.code, str(exc))
         if run_now["status"] in ("succeeded", "partial"):
             if run_now["profile"] == "environment":
                 env_facts = analysis_worker.load_environment_facts(conn, created["analysis_id"])
