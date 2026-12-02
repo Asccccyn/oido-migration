@@ -1,5 +1,7 @@
 # oído
 
+- 2026-12-02（本地开发基线，未发布）· `5f7a4b6` 与 Siren `9d5198a`：短期引用入库前的取消事实持久化，并在资产提交事务内裁决；按作业键取消后仅在无其他活跃作业时回收共享临时资产，整资产删除原合同保持。`temporary_audio_state` 及环境摘要按正本实际清理终态给证据；待清理原键重试、真实 HTTP 在途接收及共享作业均隔离通过。迁移 v7 仅隔离验证；现役 PID、v6 库和运行包未改动。
+
 - 2026-12-02 05:25 PST 生产配置已启用 `environment_analysis`。运行包 `joint-20261129-cf9eb63` 以独立 Siren 身份接收通话环境窗口；就绪接口实测开关为 true。Siren 经正式接口用合成输入完成 `yamnet-onnx-v1` 分析，临时原音已清理，26 个既有标准音频资产的记录键已核对。切前备份和回执在 `~/Backups/call-audio-20261202-d67141c1-36aac21/`。
 
 - 2026-12-02（本地开发基线，待发布）· `e01c6ff` 使环境分析取消与已删除音频重放成为终态（`src/oido/api/http.py`、`src/oido/service/ingest.py` 及单测 `tests/unit/test_environment_cancel_terminal.py`）。现役生产进程（PID `68206`，端口 `8791`）仍运行 `joint-20261129-cf9eb63`（库 v6）。
