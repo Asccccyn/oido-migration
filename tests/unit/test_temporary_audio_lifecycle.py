@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from oido.api.http import create_app
 from oido.config import OidoConfig
+from oido.service.analyses import AnalysisService, AnalysisError
 from oido.service.assets import AssetService
 from oido.service.ingest import IngestService, RefError
 from oido.storage.db import migrate, open_db
@@ -41,6 +42,31 @@ def test_temporary_cancel_does_not_cancel_another_job_and_retries_cleanup(tmp_pa
             assert analyze('A').json()=={'analysis_id':a,'state':'cancelled'}
             assert conn.execute('SELECT status FROM analysis_runs WHERE analysis_id=?',(b,)).fetchone()[0]=='queued'
             assert client.post('/v1/analyses:cancel-by-key',headers=auth,json=one).json()['temporary_audio_state']=='retained'
+            # A late create using this exact key must not resurrect a job
+            # when the shared audio is intentionally left available to B.
+            late={'audio_ref':ref,'idempotency_key':'late','scope_key':'late','purge_temporary':True}
+            cancelled=client.post('/v1/analyses:cancel-by-key',headers=auth,json=late).json()
+            assert cancelled['matched']==0 and cancelled['cancelled_before_create'] and cancelled['temporary_audio_state']=='retained'
+            for _ in range(2):
+                blocked=analyze('late')
+                assert blocked.status_code==410 and blocked.json()['code']=='ANALYSIS_CANCELLED'
+                assert client.post('/v1/analyses:cancel-by-key',headers=auth,json=late).json()['cancelled_before_create']
+            wrong=client.post('/v1/analyses',headers=auth,json={'audio_ref':ref,'profile':'environment',
+                'idempotency_key':'late','scope_key':'different','wait_ms':0})
+            assert wrong.status_code==409 and wrong.json()['code']=='IDEMPOTENCY_CONFLICT'
+            assert conn.execute("SELECT COUNT(*) FROM analysis_runs WHERE idempotency_key='late'").fetchone()[0]==0
+            reopened=open_db(cfg.data_root/'metadata/oido.sqlite3')
+            try:
+                with pytest.raises(AnalysisError) as stopped:
+                    AnalysisService(reopened).create(audio_id=aid,profile='environment',requested_by='siren',idempotency_key='late',scope_key='late')
+                assert stopped.value.code=='analysis_cancelled'
+            finally:
+                reopened.close()
+            assert conn.execute('SELECT status FROM analysis_runs WHERE analysis_id=?',(b,)).fetchone()[0]=='queued'
+            # A new key in that scope remains legitimate (not a scope-wide ban).
+            future=client.post('/v1/analyses',headers=auth,json={'audio_ref':ref,'profile':'environment',
+                'idempotency_key':'late-next','scope_key':'late','wait_ms':0})
+            assert future.status_code==200 and future.json()['state']=='queued'
             # Explicit whole-asset deletion retains its stronger contract.
             assert client.delete('/v1/audio/'+aid,headers=auth).json()['lifecycle']=='tombstoned'
             assert conn.execute('SELECT status FROM analysis_runs WHERE analysis_id=?',(b,)).fetchone()[0]=='cancelled'

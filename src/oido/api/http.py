@@ -427,6 +427,7 @@ def create_app(config: OidoConfig | None = None, conn: sqlite3.Connection | None
         return {
             "matched": result["matched"],
             "cancelled_ids": result["cancelled_ids"],
+            **({"cancelled_before_create": True} if result.get("cancelled_before_create") else {}),
             "purged_temporary_assets": purged,
             **({"temporary_audio_state": ref_state} if ref_state is not None else {}),
         }

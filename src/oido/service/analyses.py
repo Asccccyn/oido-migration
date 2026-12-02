@@ -26,6 +26,9 @@ from oido.domain.states import (
 )
 
 PROFILES = ("prosody", "full_evidence", "conversation_fast", "inspect_range", "environment")
+# An operation may be cancelled before its analysis_runs row exists. Keep
+# that terminal intent in the existing idempotency ledger, not a fake job.
+CANCELLED_BEFORE_CREATE = "analysis.cancel-before-create"
 
 
 class AnalysisError(Exception):
@@ -89,37 +92,35 @@ class AnalysisService:
             idempotency_key = None
         if scope_key is not None:
             scope_key = scope_key.strip() or None
-        asset = self.conn.execute(
-            "SELECT owner, lifecycle FROM audio_assets WHERE audio_id = ?", (audio_id,)
-        ).fetchone()
-        if asset is None or asset["owner"] != requested_by or asset["lifecycle"] != "active":
-            raise AnalysisError("not_visible", "audio not found", 404)
         # R6′（2026-10-23，她批 R6P 方案）：digest 纳入版本成分——pipeline 方法版本 +
         # 当前可信转写内容 hash（无转写=哨兵）。同源在新版本下产生新 digest=新分析，
         # 旧错误结果不再命中；操作幂等键语义不变（同键异 digest 仍 409，E11 反例保留）。
         pipeline_version = _pipeline_version(profile)
-        transcript_hash = "environment-no-transcript" if profile == "environment" else _transcript_hash(self.conn, audio_id)
-        request_payload = {"audio_id": audio_id, "profile": profile,
-                           "range": range_, "budget": budget,
-                           "pipeline_version": pipeline_version,
-                           "transcript_sha256": transcript_hash,
-                           **({"scope_key": scope_key} if scope_key is not None else {})}
-        digest = _digest(request_payload)
-        if idempotency_key:
-            existing = self._find_by_key(requested_by, idempotency_key)
-            if existing is not None:
-                if existing["request_digest"] != digest:
-                    # E11：同 key 不同请求 → 409，不串用旧任务
-                    raise AnalysisError(
-                        "idempotency_conflict",
-                        "idempotency key reused with a different request",
-                        409,
-                    )
-                return {"analysis_id": existing["analysis_id"], "deduplicated": True, "superseded_audio_ids": []}
         analysis_id = new_id("run")
         now = utc_now_rfc3339()
         superseded_audio_ids: list[str] = []
         try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            asset = self.conn.execute("SELECT owner,lifecycle FROM audio_assets WHERE audio_id=?", (audio_id,)).fetchone()
+            if asset is None or asset["owner"] != requested_by or asset["lifecycle"] != "active":
+                raise AnalysisError("not_visible", "audio not found", 404)
+            transcript_hash = "environment-no-transcript" if profile == "environment" else _transcript_hash(self.conn, audio_id)
+            request_payload = {"audio_id": audio_id, "profile": profile, "range": range_, "budget": budget,
+                               "pipeline_version": pipeline_version, "transcript_sha256": transcript_hash,
+                               **({"scope_key":scope_key} if scope_key is not None else {})}
+            digest = _digest(request_payload)
+            if idempotency_key:
+                existing = self._find_by_key(requested_by, idempotency_key)
+                if existing is not None:
+                    if existing["request_digest"] != digest:
+                        raise AnalysisError("idempotency_conflict", "idempotency key reused with a different request", 409)
+                    self.conn.commit()
+                    return {"analysis_id": existing["analysis_id"], "deduplicated": True, "superseded_audio_ids": []}
+                cancelled = self._cancelled_before_create(requested_by,idempotency_key)
+                if cancelled is not None:
+                    if cancelled.get("scope_key") is not None and cancelled["scope_key"] != scope_key:
+                        raise AnalysisError("idempotency_conflict", "cancelled analysis key belongs to another scope", 409)
+                    raise AnalysisError("analysis_cancelled", "analysis operation was cancelled before creation", 410)
             # P6 + 复审 D12：环境分析合并必须按 (requested_by, scope_key) 隔离——
             # 不同通话/采集代次绝不互相取消，同通话/采集代次内的新窗口才取代尚未开始的旧 queued 任务。
             if profile == "environment":
@@ -164,22 +165,13 @@ class AnalysisService:
                 ),
             )
             if cur.rowcount != 1:
-                self.conn.rollback()
                 raise AnalysisError("not_visible", "audio not found", 404)
             self.conn.commit()
-        except sqlite3.IntegrityError:
-            # F07：并发下唯一索引先于我们插入——回读比对，去重或 409
+        except Exception:
+            # BEGIN IMMEDIATE serializes the key lookup, cancellation fact and
+            # INSERT; a competing creator observes the original key above.
             self.conn.rollback()
-            existing = self._find_by_key(requested_by, idempotency_key) if idempotency_key else None
-            if existing is None:
-                raise
-            if existing["request_digest"] != digest:
-                raise AnalysisError(
-                    "idempotency_conflict",
-                    "idempotency key reused with a different request",
-                    409,
-                )
-            return {"analysis_id": existing["analysis_id"], "deduplicated": True, "superseded_audio_ids": []}
+            raise
         return {"analysis_id": analysis_id, "deduplicated": False, "superseded_audio_ids": superseded_audio_ids}
 
     def _find_by_key(self, principal: str, key: str) -> Optional[sqlite3.Row]:
@@ -188,6 +180,11 @@ class AnalysisService:
                WHERE requested_by = ? AND idempotency_key = ?""",
             (principal, key),
         ).fetchone()
+
+    def _cancelled_before_create(self, principal: str, key: str) -> Optional[dict]:
+        row = self.conn.execute("SELECT response_ref FROM idempotency_records WHERE principal=? AND endpoint=? AND key=?",
+                                (principal,CANCELLED_BEFORE_CREATE,key)).fetchone()
+        return json.loads(row["response_ref"]) if row is not None else None
 
     # ── 认领（F01：条件 UPDATE 原子校验，删除/取消后不可复活）──────────
     def claim(self, analysis_id: str, *, worker: str, lease_seconds: int = 300) -> Optional[dict]:
@@ -460,6 +457,10 @@ class AnalysisService:
         scope_key: Optional[str] = None,
     ) -> dict:
         """D12：在尚未拿到 analysis_id 前按稳定操作键或通话作用域原子取消（递增 fencing_token）。"""
+        if idempotency_key is not None and not idempotency_key.strip():
+            idempotency_key = None
+        if scope_key is not None:
+            scope_key = scope_key.strip() or None
         if not idempotency_key and not scope_key:
             raise AnalysisError("invalid_input", "idempotency_key or scope_key required", 422)
         clauses = ["aa.owner = ?", "ar.requested_by = ?"]
@@ -472,6 +473,7 @@ class AnalysisService:
             params.append(scope_key)
         cancelled_ids: list[str] = []
         audio_ids: list[str] = []
+        cancelled_before_create = False
         now = utc_now_rfc3339()
         try:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -482,6 +484,19 @@ class AnalysisService:
                     WHERE {' AND '.join(clauses)}""",
                 tuple(params),
             ).fetchall()
+            if idempotency_key and self._find_by_key(principal,idempotency_key) is None:
+                # Cancellation and creation serialize on this writer lock.
+                # Scope-only cancellation is a snapshot of existing jobs;
+                # do not fence every future window in that reusable scope.
+                prior = self._cancelled_before_create(principal,idempotency_key)
+                if prior is not None:
+                    if prior.get("scope_key") is not None and scope_key is not None and prior["scope_key"] != scope_key:
+                        raise AnalysisError("idempotency_conflict", "cancelled analysis key belongs to another scope", 409)
+                else:
+                    fact = {"scope_key":scope_key, "state":"cancelled"}
+                    self.conn.execute("INSERT INTO idempotency_records(principal,endpoint,key,request_digest,response_ref,created_at) VALUES(?,?,?,?,?,?)",
+                                      (principal,CANCELLED_BEFORE_CREATE,idempotency_key,_digest({"scope_key":scope_key}),json.dumps(fact),now))
+                cancelled_before_create = True
             for r in rows:
                 audio_ids.append(r["audio_id"])
                 if not is_terminal_job(r["status"]):
@@ -502,6 +517,7 @@ class AnalysisService:
             "matched": len(rows),
             "cancelled_ids": cancelled_ids,
             "audio_ids": sorted(set(audio_ids)),
+            "cancelled_before_create": cancelled_before_create,
         }
 
     # ── 读取（F03：删除后不可读）───────────────────────────────────────

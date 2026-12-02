@@ -189,17 +189,12 @@ class TestS03UploadOrphan:
 # ── S04：删除赢在创建之前 → 无新 queued 任务 ──────────────────────────
 class TestS04CreateDeleteRace:
     def test_create_after_delete_returns_404_no_queued_garbage(self, env):
-        def inject(real):
-            AssetService(real, ObjectStore(env["tmp"] / "objects")).request_delete(
-                env["audio_id"], principal=OWNER)
-
-        racy = AnalysisService(Interpose(
-            env["conn"],
-            lambda sql: sql.startswith("INSERT INTO analysis_runs"),
-            inject,
-        ))
+        # Deletion wins at the writer transaction boundary. An interposed
+        # second writer between lookup and INSERT cannot commit any more
+        # because creation itself owns BEGIN IMMEDIATE.
+        AssetService(env['conn2'],ObjectStore(env['tmp']/'objects')).request_delete(env['audio_id'],principal=OWNER)
         with pytest.raises(AnalysisError) as ei:
-            racy.create(audio_id=env["audio_id"], profile="conversation_fast",
+            env['analyses'].create(audio_id=env["audio_id"], profile="conversation_fast",
                         requested_by=OWNER)
         assert ei.value.http_status == 404
         queued = env["conn"].execute(

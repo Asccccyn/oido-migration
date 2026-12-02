@@ -6,6 +6,8 @@ SELECT 与 UPDATE 之间注入另一真实连接的合法操作（审计同款�
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from pathlib import Path
 
 import pytest
@@ -316,34 +318,28 @@ class TestF07IdempotencyRace:
     def test_concurrent_same_request_dedupes(self, env):
         payload = dict(audio_id=env["audio_id"], profile="conversation_fast",
                        requested_by=OWNER, idempotency_key="race-key")
-
-        def inject(_real):
-            # 真实并发：第二连接先插入同 key 同请求并提交
-            AnalysisService(env["conn2"]).create(**payload)
-
-        racy = AnalysisService(Interpose(
-            env["conn"],
-            lambda sql: sql.startswith("INSERT INTO analysis_runs"),
-            inject,
-        ))
-        result = racy.create(**payload)
-        assert result["deduplicated"] is True, "并发同请求应去重到已建任务"
+        # The key and insert now share BEGIN IMMEDIATE. Launch both legitimate
+        # requests before the lock rather than injecting an impossible writer
+        # after the first request has already acquired it.
+        barrier=Barrier(2)
+        def submit(conn):
+            barrier.wait();return AnalysisService(conn).create(**payload)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a,b=pool.map(submit,[env['conn'],env['conn2']])
+        assert a['analysis_id']==b['analysis_id']
+        assert sorted([a['deduplicated'],b['deduplicated']])==[False,True]
 
     def test_concurrent_different_request_409(self, env):
-        def inject(_real):
-            AnalysisService(env["conn2"]).create(audio_id=env["audio_id"],
-                                                 profile="conversation_fast",
-                                                 requested_by=OWNER, idempotency_key="k9")
-
-        racy = AnalysisService(Interpose(
-            env["conn"],
-            lambda sql: sql.startswith("INSERT INTO analysis_runs"),
-            inject,
-        ))
-        with pytest.raises(AnalysisError) as ei:
-            racy.create(audio_id=env["audio_id"], profile="full_evidence",
-                        requested_by=OWNER, idempotency_key="k9")
-        assert ei.value.http_status == 409
+        barrier=Barrier(2)
+        def submit(pair):
+            conn,profile=pair;barrier.wait()
+            try:
+                AnalysisService(conn).create(audio_id=env['audio_id'],profile=profile,requested_by=OWNER,idempotency_key='k9')
+                return 200
+            except AnalysisError as exc: return exc.http_status
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses=list(pool.map(submit,[(env['conn'],'conversation_fast'),(env['conn2'],'full_evidence')]))
+        assert sorted(statuses)==[200,409]
 
 
 # ── F08：range/budget 持久化并可恢复 ──────────────────────────────────
